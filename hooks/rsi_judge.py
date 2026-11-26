@@ -238,13 +238,16 @@ def judge_pending(spec: dict, registry: dict, excerpts: List[dict]) -> Tuple[int
     return judged, len(pending) - judged - failed
 
 
-def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict],
-                 excerpts: List[dict], th: dict) -> dict:
-    start = window_start(reg_rule)
-    info = {e["id"]: e for e in excerpts if _ex_date(e) >= start}
+def zero_upper(n: int) -> Optional[float]:
+    """기회 n 세션에 교정 0 일 때 세션당 교정률의 단측 95% 정확 상한 1 - 0.05^(1/n). n=5 면 약 0.45."""
+    return 1 - 0.05 ** (1.0 / n) if n > 0 else None
+
+
+def _sessions(rule_id: str, rule: dict, judgments: List[dict], info: Dict[str, dict],
+              quotes: Optional[List[str]] = None) -> Tuple[Set[str], Set[str]]:
+    """info(발췌 id → 발췌) 안에서 규칙의 (교정 세션, 기회 세션). 교정이 난 세션은 기회에도 넣는다."""
     corr: Set[str] = set()
     opp: Set[str] = set()
-    quotes: List[str] = []
     for r in judgments:
         e = info.get(r.get("excerpt"))
         if r.get("rule") != rule_id or e is None:
@@ -252,23 +255,45 @@ def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict]
         if r.get("correction") == "yes":
             corr.add(e["session"])
             q = (r.get("quote") or "").strip()
-            if q and len(quotes) < 3:
+            if quotes is not None and q and len(quotes) < 3:
                 quotes.append(q[:QUOTE_MAX])
         if r.get("opportunity") == "yes":
             opp.add(e["session"])
     if (rule.get("opportunity") or {}).get("kind") == "tool":
-        opp = tool_opportunity_sessions(rule, excerpts, start)
-    opp |= corr
+        opp = tool_opportunity_sessions(rule, list(info.values()), date.min)
+    return corr, opp | corr
+
+
+def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict],
+                 excerpts: List[dict], th: dict, cover_from: Optional[date] = None) -> dict:
+    """규칙 하나의 판정. cover_from(판정 캐시가 덮는 가장 이른 날)을 주면 문구 적용 전 기간도 같은 방식으로 센다.
+
+    적용 전 기간은 cover_from ~ 문구 적용일 전날이다. 적용일 당일은 앞뒤 어느 쪽에도 넣지 않는다(그날 나온
+    교정이 규칙을 만든 계기인 경우가 많다)."""
+    start = window_start(reg_rule)
+    info = {e["id"]: e for e in excerpts if _ex_date(e) >= start}
+    quotes: List[str] = []
+    corr, opp = _sessions(rule_id, rule, judgments, info, quotes)
     if len(corr) >= th["recur_sessions"]:
         verdict = "재발"
     elif corr:  # 교정은 있었지만 recur_sessions 에 못 미침(기본값 2 에서는 1개)
         verdict = "관찰"
     elif len(opp) >= th["kept_opportunity_sessions"]:
-        verdict = "지켜짐"
+        verdict = "교정 없음"  # 기회는 충분했는데 지적이 없었다. 지켜졌다는 증거는 아니다(상한을 함께 낸다)
     else:
         verdict = "판단 불가"
+    before = None
+    end = start - timedelta(days=2)  # 문구 적용일 전날
+    if cover_from is not None and cover_from <= end:
+        binfo = {e["id"]: e for e in excerpts if cover_from <= _ex_date(e) <= end}
+        bcorr, bopp = _sessions(rule_id, rule, judgments, binfo)
+        before = {"from": cover_from.isoformat(), "to": end.isoformat(),
+                  "correction_sessions": len(bcorr), "opportunity_sessions": len(bopp),
+                  "rate": len(bcorr) / len(bopp) if bopp else None}
     return {"verdict": verdict, "correction_sessions": len(corr), "opportunity_sessions": len(opp),
-            "quotes": quotes, "text_since": reg_rule.get("text_since")}
+            "rate": len(corr) / len(opp) if opp else None,
+            "upper95": zero_upper(len(opp)) if not corr else None,
+            "before": before, "quotes": quotes, "text_since": reg_rule.get("text_since")}
 
 
 def recommend(rule: dict, verdict: dict) -> Optional[str]:
@@ -288,9 +313,12 @@ def run_judge(calib: dict) -> dict:
     h = spec["judge_hash"]
     judgments = [r for r in rsi_common.read_jsonl(_cache_path())
                  if r.get("judge_hash") == h and r.get("rule") not in ("*", "!")]
+    judged = _markers(h, "*")
+    days = [d for d in (_ex_date(e) for e in excerpts if e["id"] in judged) if d > date.min]
+    cover_from = min(days) if days else None  # 판정 캐시가 덮는 가장 이른 날(문구 적용 전 비교의 시작)
     out_rules = {}
     for rid, rule in rules.items():
-        v = rule_verdict(rid, rule, registry["rules"][rid], judgments, excerpts, spec["thresholds"])
+        v = rule_verdict(rid, rule, registry["rules"][rid], judgments, excerpts, spec["thresholds"], cover_from)
         v["recommend"] = recommend(rule, v)
         v["enforced_by"] = rule.get("enforced_by")
         out_rules[rid] = v
@@ -300,7 +328,7 @@ def run_judge(calib: dict) -> dict:
         "judge_hash": h,
         "calibrated": bool(calib.get("calibrated")),
         "agreement": calib.get("agreement"),
-        "progress": {"judged": len(_markers(h, "*")), "pending": len(_pending(spec, registry, excerpts)),
+        "progress": {"judged": len(judged), "pending": len(_pending(spec, registry, excerpts)),
                      "failed": len(_markers(h, "!"))},
         "rules": out_rules,
     }

@@ -144,6 +144,19 @@ def _run_judge() -> int:
 
 # ---------------------------------------------------------------- 상태
 
+def _status_rule(rec: dict) -> str:
+    """`재발 (교정 3·기회 14 세션, 교정률 21%) · 적용 전 2026-10-28~2026-11-10 교정 5·기회 9`"""
+    line = "%s (교정 %s·기회 %s 세션" % (rec.get("verdict"), rec.get("correction_sessions"),
+                                      rec.get("opportunity_sessions"))
+    rate = rsi_inbox.rate_text(rec)
+    line += (", 교정률 %s)" % rate) if rate != "-" else ")"
+    b = rec.get("before")
+    if isinstance(b, dict):
+        line += " · 적용 전 %s~%s 교정 %s·기회 %s" % (b.get("from"), b.get("to"), b.get("correction_sessions"),
+                                                  b.get("opportunity_sessions"))
+    return line
+
+
 def cmd_status() -> int:
     state = rsi_inbox.load_state()
     print("마지막 수집: %s" % (state.get("last_collect") or "없음"))
@@ -170,9 +183,7 @@ def cmd_status() -> int:
         rules = latest.get("rules") or {}
         for rid in spec["rules"]:
             rec = rules.get(rid)
-            print("  %s: %s" % (rid, ("%s (교정 %s·기회 %s 세션)" % (
-                rec.get("verdict"), rec.get("correction_sessions"), rec.get("opportunity_sessions")))
-                if rec else "판정 전"))
+            print("  %s: %s" % (rid, _status_rule(rec) if rec else "판정 전"))
         for rid, entry in (rsi_registry.load_registry().get("rules") or {}).items():
             if not entry.get("removed") and rid not in spec["rules"]:
                 print("  %s: 대장에 없음" % rid)

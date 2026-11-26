@@ -169,6 +169,33 @@ def _cell(value) -> str:
     return str(value if value not in (None, "") else "-").replace("|", "/").replace("\n", " ")
 
 
+def _pct(v) -> str:
+    return "%d%%" % round(v * 100) if isinstance(v, (int, float)) and not isinstance(v, bool) else "-"
+
+
+def rate_text(rec: dict) -> str:
+    """교정률(교정 세션 ÷ 기회 세션). 교정이 0 이면 단측 95% 상한을 붙인다: `0% (상한 45%)`."""
+    if rec.get("rate") is None:
+        return "-"
+    if not rec.get("correction_sessions") and rec.get("upper95") is not None:
+        return "0%% (상한 %s)" % _pct(rec["upper95"])
+    return _pct(rec["rate"])
+
+
+def _before_rows(rules: dict) -> List[str]:
+    """문구 적용 전후 비교표. 적용 전 기간 판정이 캐시에 있고 그 기간에 기회가 있었던 규칙만."""
+    rows = []
+    for rid, rec in rules.items():
+        b = rec.get("before")
+        if not isinstance(b, dict) or not b.get("opportunity_sessions"):
+            continue
+        rows.append("| %s | %s ~ %s | %s / %s | %s | %s / %s | %s |" % (
+            _cell(rid), _cell(b.get("from")), _cell(b.get("to")),
+            _cell(b.get("correction_sessions")), _cell(b.get("opportunity_sessions")), _pct(b.get("rate")),
+            _cell(rec.get("correction_sessions")), _cell(rec.get("opportunity_sessions")), _pct(rec.get("rate"))))
+    return rows
+
+
 def _progress_line(day: date, verdicts: dict) -> str:
     """판정 기간(가장 이른 기간 시작 ~ 오늘)과 진행(남은·실패 발췌). 판정이 덜 끝났으면 여기서 보인다."""
     starts = []
@@ -224,14 +251,26 @@ def render(day: date, verdicts: dict, removes: List[dict], hooks: List[dict], re
             draft = json.dumps(draft_rule(u["id"], text), ensure_ascii=False, separators=(",", ":"))
             lines.append("- [%s] %s — %s" % (u["id"], text, draft))
         lines.append("")
-    lines += ["## 전체 판정표", "| 규칙 | 판정 | 교정 세션 | 기회 세션 | 문구 적용일 | 지난 제안·결정 |",
-              "|---|---|---|---|---|---|"]
+    lines += ["## 전체 판정표", "| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | 문구 적용일 | 지난 제안·결정 |",
+              "|---|---|---|---|---|---|---|"]
     for rid, rec in rules.items():
         last = "hook으로 강제 중" if rec.get("enforced_by") else history.get(rid)
-        lines.append("| %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
             _cell(rid), _cell(rec.get("verdict")), _cell(rec.get("correction_sessions")),
-            _cell(rec.get("opportunity_sessions")), _cell(rec.get("text_since")), _cell(last)))
+            _cell(rec.get("opportunity_sessions")), rate_text(rec), _cell(rec.get("text_since")), _cell(last)))
     lines.append("")
+    lines.append("> 교정률 = 교정 세션 ÷ 기회 세션. 교정이 0 이면 괄호 안은 세션당 교정률의 단측 95% 상한이다"
+                 "(지적되지 않은 위반은 세지 않는다).")
+    lines.append("")
+    before = _before_rows(rules)
+    if before:
+        lines += ["### 문구 적용 전후",
+                  "> 같은 판정 캐시로 센 적용 전(적용일 전날까지)과 적용 뒤(다음 날부터). 적용일 당일은 빼고 센다.",
+                  "> 주의: dream 은 교정이 나온 직후에 규칙을 제안하므로 적용 전에 교정이 몰리는 것이 보통이다"
+                  "(평균으로 돌아가는 효과). 줄었다는 것만으로 규칙이 먹혔다고 보지 않는다.",
+                  "",
+                  "| 규칙 | 적용 전 기간 | 전 교정 / 기회 | 전 교정률 | 뒤 교정 / 기회 | 뒤 교정률 |",
+                  "|---|---|---|---|---|---|"] + before + [""]
     return "\n".join(lines)
 
 

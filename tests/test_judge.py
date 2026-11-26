@@ -52,13 +52,55 @@ class VerdictTest(unittest.TestCase):
         v = self.verdict([j("e0", corr="yes")], exs)
         self.assertEqual(v["verdict"], "관찰")
         v = self.verdict([j("e%d" % n, opp="yes") for n in range(5)], exs)
-        self.assertEqual(v["verdict"], "지켜짐")
+        self.assertEqual(v["verdict"], "교정 없음")
         self.assertEqual(v["opportunity_sessions"], 5)
         v = self.verdict([j("e%d" % n, opp="yes") for n in range(4)], exs)
         self.assertEqual(v["verdict"], "판단 불가")
         v = self.verdict([j("e%d" % n, opp="unknown", corr="unknown") for n in range(8)], exs)
         self.assertEqual(v["verdict"], "판단 불가")
         self.assertEqual(v["text_since"], "2026-11-10")
+
+    def test_rate_and_zero_upper(self):
+        exs = [ex("e%d" % n, "s%d" % n) for n in range(8)]
+        v = self.verdict([j("e%d" % n, opp="yes") for n in range(5)], exs)
+        self.assertEqual(v["rate"], 0.0)
+        self.assertAlmostEqual(v["upper95"], 1 - 0.05 ** (1 / 5))
+        self.assertAlmostEqual(v["upper95"], 0.4507, places=4)
+        v = self.verdict([j("e0", corr="yes"), j("e1", corr="yes")] + [j("e%d" % n, opp="yes") for n in range(2, 8)],
+                         exs)
+        self.assertEqual(v["rate"], 0.25)
+        self.assertIsNone(v["upper95"])  # 교정이 있으면 상한은 내지 않는다
+        v = self.verdict([], exs)
+        self.assertIsNone(v["rate"])
+        self.assertIsNone(v["upper95"])
+        self.assertAlmostEqual(rsi_judge.zero_upper(29), 0.098, places=3)
+        self.assertGreater(rsi_judge.zero_upper(28), 0.10)
+        self.assertIsNone(rsi_judge.zero_upper(0))
+
+    def test_before_window(self):
+        # 문구 적용일 2026-11-10: 적용 전 = cover_from ~ 11-09, 당일(11-10)은 양쪽 다 빠지고, 적용 뒤 = 11-11 부터.
+        exs = [ex("b1", "s1", day="2026-11-05"), ex("b2", "s2", day="2026-11-09"), ex("b3", "s3", day="2026-11-09"),
+               ex("d0", "s4", day="2026-11-10"), ex("a1", "s5", day="2026-11-12"), ex("a2", "s6", day="2026-11-13")]
+        js = [j("b1", corr="yes"), j("b2", opp="yes"), j("b3", corr="yes"), j("d0", corr="yes"),
+              j("a1", opp="yes"), j("a2", corr="yes")]
+        v = rsi_judge.rule_verdict("R1", llm_rule(), REG, js, exs, TH, cover_from=date(2026, 11, 5))
+        self.assertEqual((v["correction_sessions"], v["opportunity_sessions"]), (1, 2))
+        self.assertEqual(v["before"], {"from": "2026-11-05", "to": "2026-11-09", "correction_sessions": 2,
+                                       "opportunity_sessions": 3, "rate": 2 / 3})
+        # 캐시가 적용일 전날보다 늦게 시작하거나, cover_from 이 없으면 적용 전 비교는 없다.
+        self.assertIsNone(rsi_judge.rule_verdict("R1", llm_rule(), REG, js, exs, TH,
+                                                 cover_from=date(2026, 11, 10))["before"])
+        self.assertIsNone(self.verdict(js, exs)["before"])
+
+    def test_before_window_tool_rule(self):
+        rule = llm_rule(opportunity={"kind": "tool", "tools": ["Bash"], "pattern": r"gh\s+pr\s+merge"})
+        exs = [ex("b1", "s1", day="2026-11-05", tools=[{"name": "Bash", "arg": "gh pr merge 1"}]),
+               ex("b2", "s2", day="2026-11-08", tools=[{"name": "Bash", "arg": "gh pr view"}]),
+               ex("a1", "s3", day="2026-11-12", tools=[{"name": "Bash", "arg": "gh pr merge 2"}])]
+        v = rsi_judge.rule_verdict("R1", rule, REG, [], exs, TH, cover_from=date(2026, 11, 5))
+        self.assertEqual(v["opportunity_sessions"], 1)
+        self.assertEqual(v["before"]["opportunity_sessions"], 1)
+        self.assertEqual(v["before"]["correction_sessions"], 0)
 
     def test_same_session_counts_once(self):
         exs = [ex("e1", "s1"), ex("e2", "s1")]
@@ -67,7 +109,7 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(len(v["quotes"]), 2)
 
     def test_below_recur_threshold_is_observe(self):
-        # recur_sessions 를 올려도 교정이 1회 이상이면 '지켜짐'·'판단 불가'가 아니라 '관찰'이다.
+        # recur_sessions 를 올려도 교정이 1회 이상이면 '교정 없음'·'판단 불가'가 아니라 '관찰'이다.
         exs = [ex("e%d" % n, "s%d" % n) for n in range(8)]
         js = [j("e0", corr="yes"), j("e1", corr="yes")] + [j("e%d" % n, opp="yes") for n in range(2, 7)]
         v = rsi_judge.rule_verdict("R1", llm_rule(), REG, js, exs, dict(TH, recur_sessions=3))
@@ -462,6 +504,35 @@ class RunJudgeTest(unittest.TestCase):
             self.assertEqual(rec["agreement"], 0.9)
             path = kit / "verdicts" / ("%s.json" % rsi_common.today().isoformat())
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), rec)
+            self.assertIsNone(r1["before"])  # 판정 캐시가 문구 적용일(11-10)보다 뒤(11-20)부터라 비교 없음
+            self.assertEqual(r1["rate"], 1.0)
+
+    def test_run_judge_before_uses_judged_cover(self):
+        # 적용 전 비교는 현재 judge_hash 로 판정이 끝난("*") 발췌 중 가장 이른 날부터 센다.
+        # 판정 안 된 더 이른 발췌(e0, 11-01)는 시작일을 앞당기지 않는다.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RSI_KIT_HOME": tmp, "RSI_CLAUDE_DIR": tmp}):
+            kit = Path(tmp)
+            spec = {"rules": {"R1": llm_rule()}, "thresholds": dict(TH), "judge_prompt": "SYS", "hash": "s1",
+                    "judge_hash": "h1", "prompt_hash": "p"}
+            reg = {"rules": {"R1": {"id": "R1", "text": "t", "text_since": "2026-11-10", "removed": None}}}
+            exs = [ex("e0", "s0", day="2026-11-01"), ex("e1", "s1", day="2026-11-04"),
+                   ex("e2", "s2", day="2026-11-06"), ex("e3", "s3", day="2026-11-20")]
+            rows = [dict(j("e1", corr="yes"), judge_hash="h1"), dict(j("e2", opp="yes"), judge_hash="h1"),
+                    dict(j("e3", opp="yes"), judge_hash="h1"), dict(j("e0", corr="yes"), judge_hash="old")]
+            rows += [{"excerpt": e, "rule": "*", "judge_hash": "h1"} for e in ("e1", "e2", "e3")]
+            rows.append({"excerpt": "e0", "rule": "*", "judge_hash": "old"})
+            rsi_common.append_jsonl(kit / "judgments.jsonl", rows)
+            with mock.patch("rsi_judge.load_spec", return_value=spec), \
+                    mock.patch("rsi_judge.load_registry", return_value=reg), \
+                    mock.patch("rsi_judge.load_excerpts", return_value=exs), \
+                    mock.patch("rsi_judge.ask_model", side_effect=AssertionError("모델 호출 금지")):
+                rec = rsi_judge.run_judge({})
+            r1 = rec["rules"]["R1"]
+            self.assertEqual(r1["before"], {"from": "2026-11-04", "to": "2026-11-09", "correction_sessions": 1,
+                                            "opportunity_sessions": 2, "rate": 0.5})
+            self.assertEqual((r1["verdict"], r1["correction_sessions"], r1["opportunity_sessions"]),
+                             ("판단 불가", 0, 1))
+            self.assertAlmostEqual(r1["upper95"], 0.95)
 
 
 if __name__ == "__main__":
