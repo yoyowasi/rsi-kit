@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,53 @@ def kit_dir() -> Path:
 def claude_dir() -> Path:
     raw = os.environ.get("RSI_CLAUDE_DIR")
     return Path(raw) if raw else Path.home() / ".claude"
+
+
+def codex_home() -> Path:
+    """RSI_CODEX_HOME > CODEX_HOME > 설치가 적은 codex_home(--codex-home) > ~/.codex."""
+    raw = os.environ.get("RSI_CODEX_HOME") or os.environ.get("CODEX_HOME")
+    if not raw:
+        saved = load_json(kit_dir() / "config.json", {})
+        raw = saved.get("codex_home") if isinstance(saved, dict) and isinstance(saved.get("codex_home"), str) else None
+    return Path(raw).expanduser() if raw else Path.home() / ".codex"
+
+
+# ---------------------------------------------------------------- 설정 (~/.rsi-kit/config.json, 설치가 쓴다)
+
+AGENTS = ("claude", "codex")
+
+
+def config() -> dict:
+    """agents·judge_backend·judge_model·codex_exe. 없거나 잘못된 값은 기본값으로 읽는다.
+    채점 모델 기본값은 claude 일 때만 haiku 다. codex 인데 모델이 없으면 None 이고, 부르는 쪽이 알린다."""
+    raw = load_json(kit_dir() / "config.json", {})
+    raw = raw if isinstance(raw, dict) else {}
+    agents = raw.get("agents")
+    picked = [a for a in AGENTS if isinstance(agents, list) and a in agents]  # 아는 이름만, 중복 없이, 정한 순서로
+    backend = raw.get("judge_backend") if raw.get("judge_backend") in AGENTS else "claude"
+    model = raw.get("judge_model")
+    model = model.strip() if isinstance(model, str) and model.strip() else ("haiku" if backend == "claude" else None)
+    exe = raw.get("codex_exe")
+    return {"agents": picked or ["claude"], "judge_backend": backend, "judge_model": model,
+            "codex_exe": exe.strip() if isinstance(exe, str) and exe.strip() else None}
+
+
+# 출처: second-brain-kit hooks/brain_common.py 의 codex_exe (설정을 이 킷 config 로 바꿈)
+def codex_exe() -> Optional[str]:
+    """codex 실행 파일: 설정 > PATH > Windows 앱 설치 폴더의 가장 최근 버전. 없으면 None."""
+    configured = config()["codex_exe"]
+    if configured and Path(configured).expanduser().is_file():
+        return str(Path(configured).expanduser())
+    found = shutil.which("codex")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if os.name == "nt" and local:
+        builds = sorted((Path(local) / "OpenAI" / "Codex" / "bin").glob("*/codex.exe"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+        if builds:
+            return str(builds[0])
+    return None
 
 
 def _second_brain_config() -> dict:
@@ -144,7 +192,7 @@ def scrub(text: str) -> str:
 
 def log(message: str) -> None:
     try:
-        path = claude_dir() / "hooks" / "rsi.log"
+        path = kit_dir() / "rsi.log"  # hooks 폴더 밖: 잠금 hook 이 hooks/rsi* 를 지키므로 로그는 따로 둔다
         path.parent.mkdir(parents=True, exist_ok=True)
         line = "%s [%d] %s\n" % (now().strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), message)
         with open(path, "ab") as f:

@@ -16,7 +16,7 @@ import rsi_inbox  # noqa: E402
 import rsi_registry  # noqa: E402
 import rsi_review  # noqa: E402
 import rsi_spec  # noqa: E402
-from rsi_common import claude_dir, kit_dir, log, now, today, vault_dir  # noqa: E402
+from rsi_common import kit_dir, log, now, today, vault_dir  # noqa: E402
 from rsi_judge import judge_pending, run_judge  # noqa: E402
 from rsi_model import AuthError  # noqa: E402
 from rsi_spec import SpecError, SpecMissing, load_spec  # noqa: E402
@@ -29,15 +29,12 @@ BUSY = "다른 작업자가 실행 중"
 
 # ---------------------------------------------------------------- 수집
 
-def _current_rules() -> dict:
-    rules = {}
-    try:
-        text = (claude_dir() / "CLAUDE.md").read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        text = ""
-    rules.update(rsi_registry.read_global_rules(text))
-    rules.update(rsi_registry.read_memory_rules(claude_dir() / "projects"))
-    return rules
+SOURCE_MISSING = ("[rsi] 규칙 원본(볼트 99_System/배운 규칙.md)이 없어 RSI 판정을 건너뜁니다. "
+                  "세컨드 브레인 킷(https://github.com/yoyowasi/second-brain-kit)을 설치하고 `sb rules import`로 원본을 만드세요.")
+
+
+def source_missing() -> bool:
+    return rsi_registry.read_source(vault_dir()) is None
 
 
 def _adoptions(rules: dict) -> dict:
@@ -47,10 +44,22 @@ def _adoptions(rules: dict) -> dict:
     return {}
 
 
-def _update_registry() -> Tuple[dict, dict]:
-    rules = _current_rules()
+def _update_registry() -> Tuple[dict, Optional[dict]]:
+    """규칙 사실은 볼트 원본에서, 에이전트별 적용일은 설치한 에이전트의 사본에서 따라간다.
+    원본이 없으면 registry 를 건드리지 않는다(규칙이 모두 '사라짐'으로 찍히지 않게)."""
     registry = rsi_registry.load_registry()
-    rsi_registry.update_registry(registry, rules, today(), _adoptions(rules))
+    entries = rsi_registry.read_source(vault_dir())
+    if entries is None:
+        log("규칙 원본 없음: registry 갱신 건너뜀")
+        return registry, None
+    if not entries and any(not r.get("removed") for r in (registry.get("rules") or {}).values()):
+        # 파일은 있는데 규칙이 하나도 안 읽힘: 비었거나 반쯤 쓴 파일(동기화 중)일 가능성이 크다. 모두 '사라짐'으로 찍지 않는다
+        log("규칙 원본에서 규칙을 하나도 읽지 못함: registry 갱신 건너뜀(파일이 비었거나 형식이 깨졌는지 확인)")
+        return registry, None
+    rules = {e["id"]: e["text"] for e in entries}
+    p_ids = {e["num"]: e["id"] for e in entries if e["num"].startswith("P")}
+    copies = {a: rsi_registry.agent_copy_rules(a, p_ids) for a in rsi_common.config()["agents"]}
+    rsi_registry.update_registry(registry, rules, today(), _adoptions(rules), copies)
     rsi_registry.save_registry(registry)
     return registry, rules
 
@@ -69,10 +78,15 @@ def _run_collect() -> int:
     written, registry = _collect(state, state.get("collected_until") or 0)
     rsi_inbox.save_state(state)
     print("수집 완료: 새 발췌 %d개, 규칙 %d개" % (written, len(registry["rules"])))
+    if source_missing():
+        print(SOURCE_MISSING)
     return 0
 
 
 def _run_init() -> int:
+    if source_missing():
+        print(SOURCE_MISSING)
+        return 1
     state = rsi_inbox.load_state()
     _collect(state, 0)
     rsi_inbox.save_state(state)
@@ -102,6 +116,11 @@ def _run_judge() -> int:
     except SpecError as e:
         print("판정 기준 없음: %s" % e)
         return 0
+    if spec["judge_backend"] == "codex" and not spec["judge_model"]:  # 모델을 부르기 전에 멈춘다(시도로 치지 않는다)
+        msg = "채점 도구가 codex 인데 채점 모델이 없습니다: ~/.rsi-kit/config.json 의 judge_model 을 정하거나 설치를 다시 하세요"
+        log(msg)
+        print(msg)
+        return 0
     state = rsi_inbox.load_state()
     rsi_inbox.read_decisions(state)
     rsi_inbox.save_state(state)
@@ -128,7 +147,7 @@ def _run_judge() -> int:
         state["auth"] = now().isoformat(timespec="minutes")
         rsi_inbox.save_state(state)
         log("판정 중단: CLI 로그인 필요 (%s)" % e)
-        print("CLI 로그인이 필요합니다: 터미널에서 claude auth login")
+        print("CLI 로그인이 필요합니다: 터미널에서 %s" % _login_hint())
         return 0
     finally:
         if called:
@@ -144,8 +163,38 @@ def _run_judge() -> int:
 
 # ---------------------------------------------------------------- 상태
 
+def _status_rule(rec: dict) -> str:
+    """`재발 (교정 3·기회 14 세션, 교정률 21%) · 적용 전 2026-10-28~2026-11-10 교정 5·기회 9`"""
+    line = "%s (교정 %s·기회 %s 세션" % (rec.get("verdict"), rec.get("correction_sessions"),
+                                      rec.get("opportunity_sessions"))
+    rate = rsi_inbox.rate_text(rec)
+    line += (", 교정률 %s)" % rate) if rate != "-" else ")"
+    b = rec.get("before")
+    if isinstance(b, dict):
+        line += " · 적용 전 %s~%s 교정 %s·기회 %s" % (b.get("from"), b.get("to"), b.get("correction_sessions"),
+                                                  b.get("opportunity_sessions"))
+    agents = [a for a in rsi_common.AGENTS if a in (rec.get("by_agent") or {})]
+    if len(agents) > 1:  # 에이전트가 하나뿐이면 합친 수와 같다
+        line += " · " + " · ".join("%s %s" % (rsi_inbox.AGENT_LABEL[a], rsi_inbox.agent_count(rec, a)) for a in agents)
+    return line
+
+
+def _login_hint() -> str:
+    """채점 도구에 맞는 로그인 명령."""
+    return "codex login" if rsi_common.config()["judge_backend"] == "codex" else "claude auth login"
+
+
+SOURCE_EMPTY = ("[rsi] 규칙 원본에서 규칙을 하나도 읽지 못해 규칙 대장을 갱신하지 않았습니다. "
+                "원본(볼트 99_System/배운 규칙.md)이 비었거나 형식이 깨졌는지 확인하세요.")
+
+
 def cmd_status() -> int:
     state = rsi_inbox.load_state()
+    entries = rsi_registry.read_source(vault_dir())
+    if entries is None:
+        print(SOURCE_MISSING)
+    elif not entries and any(not r.get("removed") for r in (rsi_registry.load_registry().get("rules") or {}).values()):
+        print(SOURCE_EMPTY)  # _update_registry 가 갱신을 건너뛰는 경우: 대장이 멈춘 것을 status 에서 보이게
     print("마지막 수집: %s" % (state.get("last_collect") or "없음"))
     print("마지막 판정: %s" % (state.get("last_judge") or "없음"))
     print("발췌 수: %d" % len(load_excerpts(EPOCH)))
@@ -170,14 +219,12 @@ def cmd_status() -> int:
         rules = latest.get("rules") or {}
         for rid in spec["rules"]:
             rec = rules.get(rid)
-            print("  %s: %s" % (rid, ("%s (교정 %s·기회 %s 세션)" % (
-                rec.get("verdict"), rec.get("correction_sessions"), rec.get("opportunity_sessions")))
-                if rec else "판정 전"))
+            print("  %s: %s" % (rid, _status_rule(rec) if rec else "판정 전"))
         for rid, entry in (rsi_registry.load_registry().get("rules") or {}).items():
             if not entry.get("removed") and rid not in spec["rules"]:
                 print("  %s: 대장에 없음" % rid)
     if state.get("auth"):
-        print("CLI 로그인 필요: 터미널에서 claude auth login (%s부터)" % state["auth"])
+        print("CLI 로그인 필요: 터미널에서 %s (%s부터)" % (_login_hint(), state["auth"]))
     return 0
 
 
@@ -210,11 +257,30 @@ def _evaluate_due(report: bool = False) -> Tuple[bool, bool]:
     return _due(rsi_inbox.load_state(), today(), spec_ok, every)
 
 
+def _notify_source_missing() -> None:
+    """원본이 없으면 세션 맥락에 하루 한 번만 알린다(같은 날 두 세션이 겹쳐 두 번 나오는 것은 감수한다)."""
+    if not source_missing():
+        return
+    mark = kit_dir() / "notice-source-missing"
+    day = today().isoformat()
+    try:
+        if mark.read_text(encoding="utf-8").strip() == day:
+            return
+    except OSError:
+        pass
+    print(SOURCE_MISSING)
+    try:
+        rsi_common.atomic_write(mark, day)
+    except OSError:
+        pass
+
+
 def cmd_hook() -> int:
     try:
-        sys.stdin.read()
+        sys.stdin.buffer.read()  # Codex·Claude 는 UTF-8 로 보낸다. 내용은 쓰지 않으니 글자로 풀지 않는다
     except Exception:
         pass
+    _notify_source_missing()
     collect_due, judge_due = _evaluate_due()
     if (collect_due or judge_due) and not os.environ.get("RSI_NO_SPAWN"):
         rsi_common.spawn_background(Path(__file__).resolve(), "worker")

@@ -1,0 +1,57 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+        # ubuntu-latest(26.04)에는 setup-python 의 3.9 빌드가 없어 3.9 만 24.04 에서 돈다
+        exclude:
+          - os: ubuntu-latest
+            python: "3.9"
+        include:
+          - os: ubuntu-24.04
+            python: "3.9"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -B -m unittest discover -s tests -v
+      - name: install.sh smoke test
+        if: runner.os != 'Windows'
+        run: |
+          bash -n install.sh
+          fake_home="$(mktemp -d)"
+          # 세컨드 브레인 킷(볼트)이 먼저 있어야 하고, 채점 도구(claude CLI)가 없으면 설치가 실패(exit 3)로 끝난다.
+          # 그래서 가짜 볼트·세컨드 브레인 설정과 ~/.local/bin 의 가짜 claude 를 둔다
+          mkdir -p "$fake_home/vault" "$fake_home/.second-brain" "$fake_home/.local/bin"
+          printf '{"vault": "%s/vault"}\n' "$fake_home" > "$fake_home/.second-brain/config.json"
+          printf '#!/bin/sh\nexit 0\n' > "$fake_home/.local/bin/claude"
+          chmod +x "$fake_home/.local/bin/claude"
+          HOME="$fake_home" bash install.sh --yes --agents claude,codex --judge-backend claude
+          test -f "$fake_home/.rsi-kit/hooks/rsi.py"
+          test -f "$fake_home/.rsi-kit/hooks/rsi-guard.py"
+          grep -q '"judge_backend": "claude"' "$fake_home/.rsi-kit/config.json"
+          grep -q 'rsi-guard.py' "$fake_home/.claude/settings.json"
+          grep -q 'rsi-guard.py' "$fake_home/.codex/hooks.json"
+          # 같은 설치를 다시 해도 바뀌지 않고, 없는 세컨드 브레인이면 종료 코드 2
+          HOME="$fake_home" bash install.sh --yes --agents claude,codex --judge-backend claude
+          empty_home="$(mktemp -d)"
+          set +e
+          HOME="$empty_home" bash install.sh --yes --agents claude
+          code=$?
+          set -e
+          test "$code" -eq 2
+          test ! -e "$empty_home/.rsi-kit"

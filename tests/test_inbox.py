@@ -78,6 +78,34 @@ class InboxTest(unittest.TestCase):
         self.assertTrue(any(l.startswith("- 이유: 재발: 서로 다른 세션 3개에서 같은 교정 · ") for l in lines))
         self.assertIn("## 전체 판정표", lines)
 
+    def test_table_rate_and_before_section(self):
+        kept = dict(rec(verdict="교정 없음", corr=0, opp=5, recommend=None), rate=0.0, upper95=1 - 0.05 ** 0.2)
+        recur = dict(rec(corr=3, opp=14, since="2026-11-11"), rate=3 / 14, upper95=None,
+                     before={"from": "2026-10-28", "to": "2026-11-10", "correction_sessions": 5,
+                             "opportunity_sessions": 9, "rate": 5 / 9})
+        old = rec(verdict="판단 불가", corr=0, opp=0, recommend=None)  # 옛 판정 기록(교정률 필드 없음)
+        empty = dict(rec(verdict="판단 불가", corr=0, opp=0, recommend=None), rate=None, upper95=None,
+                     before={"from": "2026-10-28", "to": "2026-10-28", "correction_sessions": 0,
+                             "opportunity_sessions": 0, "rate": None})
+        v = verdicts({"L06": kept, "L12": recur, "L18": old, "L07": empty})
+        lines = self.render(v, []).split("\n")
+        self.assertIn("| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | 문구 적용일 | 지난 제안·결정 |", lines)
+        self.assertIn("| L06 | 교정 없음 | 0 | 5 | 0% (상한 45%) | 2026-10-27 | - |", lines)
+        self.assertIn("| L12 | 재발 | 3 | 14 | 21% | 2026-11-11 | - |", lines)
+        self.assertIn("| L18 | 판단 불가 | 0 | 0 | - | 2026-10-27 | - |", lines)
+        self.assertIn("### 문구 적용 전후", lines)
+        self.assertIn("| L12 | 2026-10-28 ~ 2026-11-10 | 5 / 9 | 56% | 3 / 14 | 21% |", lines)
+        self.assertFalse(any(l.startswith("| L06 | 2026") for l in lines))
+        self.assertFalse(any(l.startswith("| L07 | 2026") for l in lines))  # 적용 전 기회 0 이면 비교 줄 없음
+        head = lines.index("| 규칙 | 적용 전 기간 | 전 교정 / 기회 | 전 교정률 | 뒤 교정 / 기회 | 뒤 교정률 |")
+        self.assertEqual(lines[head - 1], "")  # 인용 줄 바로 뒤에 표가 붙으면 인용으로 읽힌다
+        # 소제목은 "## " 절이 아니라서 /inbox 와 채택 기록 파서에는 전체 판정표의 일부로 읽힌다.
+        self.assertFalse(any(l.startswith("## ") and "적용 전후" in l for l in lines))
+
+    def test_no_before_section_without_data(self):
+        text = self.render(verdicts({"L06": rec()}), [])
+        self.assertNotIn("### 문구 적용 전후", text)
+
     def test_header_shows_partial_progress(self):
         v = verdicts({"L06": rec(since="2026-11-05"), "L18": rec(since="2026-10-20", recommend=None)},
                      pending=7, failed=2)
@@ -151,7 +179,7 @@ class InboxTest(unittest.TestCase):
         self.assertEqual([h["id"] for h in hooks], ["L20"])
 
     def test_publish_nothing_new(self):
-        out = rsi_inbox.publish(verdicts({"L06": rec(recommend=None, verdict="지켜짐")}), REG, SPEC, 5, day=DAY)
+        out = rsi_inbox.publish(verdicts({"L06": rec(recommend=None, verdict="교정 없음")}), REG, SPEC, 5, day=DAY)
         self.assertIsNone(out)
         self.assertEqual(list((self.vault / "00_Inbox").iterdir()), [])
         self.assertEqual(rsi_inbox.load_state()["last_spec_hash"], "h1")
@@ -209,7 +237,7 @@ class InboxTest(unittest.TestCase):
         st = rsi_inbox.load_state()
         self.assertEqual(st["proposals"], {})
         self.assertEqual(st["unregistered_notified"], [])
-        log = (Path(self.tmp.name) / "claude" / "hooks" / "rsi.log").read_text(encoding="utf-8")
+        log = (Path(self.tmp.name) / "kit" / "rsi.log").read_text(encoding="utf-8")
         self.assertEqual(len([l for l in log.splitlines() if "볼트 폴더" in l]), 1)
 
     def test_write_inbox_does_not_create_vault(self):
@@ -255,6 +283,30 @@ class InboxTest(unittest.TestCase):
         props = rsi_registry.adoption_records(self.vault)[0]["proposals"]
         self.assertEqual(list(props), [1])
         self.assertNotIn("L99", props[1]["target"])
+
+    def test_inbox_table_agent_columns(self):
+        two = dict(rec(corr=2, opp=12), by_agent={"claude": {"correction_sessions": 1, "opportunity_sessions": 9},
+                                                  "codex": {"correction_sessions": 1, "opportunity_sessions": 3}})
+        lines = self.render(verdicts({"L06": two}), []).split("\n")
+        self.assertIn("| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | Claude 교정/기회 | Codex 교정/기회 | 문구 적용일 "
+                      "| 지난 제안·결정 |", lines)
+        self.assertTrue(any(l.startswith("| L06 | 재발 | 2 | 12 |") and "| 1/9 | 1/3 |" in l for l in lines), lines)
+        self.assertTrue(any("판정은 두 에이전트를 합쳐 하나다" in l for l in lines))
+        # 에이전트가 하나뿐이면(이 PC 처럼 Claude 만) 합친 수와 같으므로 에이전트 열을 두지 않는다
+        one = dict(rec(), by_agent={"claude": {"correction_sessions": 3, "opportunity_sessions": 5}})
+        lines = self.render(verdicts({"L06": one}), []).split("\n")
+        self.assertIn("| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | 문구 적용일 | 지난 제안·결정 |", lines)
+        self.assertFalse(any("두 에이전트" in l for l in lines))
+
+    def test_pretooluse_candidate_mentions_both_agents(self):
+        both = {"claude": {"correction_sessions": 2, "opportunity_sessions": 4},
+                "codex": {"correction_sessions": 1, "opportunity_sessions": 2}}
+        v = verdicts({"L06": dict(rec(recommend="hook:pretooluse"), by_agent=both)})
+        removes, hooks = self.pick(v)
+        self.assertIn("Claude·Codex 둘 다에 걸어야 함", self.render(v, removes, hooks))
+        v = verdicts({"L06": dict(rec(recommend="hook:pretooluse"), by_agent={"claude": both["claude"]})})
+        removes, hooks = self.pick(v)
+        self.assertNotIn("둘 다에", self.render(v, removes, hooks))
 
 
 if __name__ == "__main__":

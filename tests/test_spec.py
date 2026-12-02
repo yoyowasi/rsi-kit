@@ -89,6 +89,24 @@ class SpecTest(unittest.TestCase):
         (self.spec / "thresholds.json").write_text('{"review_per_run": 6}', encoding="utf-8")
         self.assertEqual(rsi_spec.load_spec()["thresholds"]["review_per_run"], 6)
 
+    def test_judge_hash_unchanged_for_default_model_and_changes_for_others(self):
+        self.write_rules()
+        base = rsi_spec.load_spec()
+        self.assertEqual((base["judge_backend"], base["judge_model"]), ("claude", "haiku"))
+        prompt, rules = base["judge_prompt"], base["rules"]
+        meaning = {rid: {"correction": r.get("correction"), "opportunity": r.get("opportunity")} for rid, r in rules.items()}
+        v1 = hashlib.sha256((prompt + "\n" + json.dumps(meaning, ensure_ascii=False, sort_keys=True)).encode("utf-8"))
+        self.assertEqual(base["judge_hash"], v1.hexdigest()[:12])  # v1 공식 그대로: 작성자 캐시를 이어 쓴다
+        cfg = self.kit / "config.json"
+        cfg.write_text(json.dumps({"judge_backend": "claude", "judge_model": "haiku"}), encoding="utf-8")
+        self.assertEqual(rsi_spec.load_spec()["judge_hash"], base["judge_hash"])
+        cfg.write_text(json.dumps({"judge_backend": "claude", "judge_model": "sonnet"}), encoding="utf-8")
+        sonnet = rsi_spec.load_spec()["judge_hash"]
+        cfg.write_text(json.dumps({"judge_backend": "codex", "judge_model": "gpt-x"}), encoding="utf-8")
+        codex = rsi_spec.load_spec()
+        self.assertEqual((codex["judge_backend"], codex["judge_model"]), ("codex", "gpt-x"))
+        self.assertEqual(len({base["judge_hash"], sonnet, codex["judge_hash"]}), 3)  # 채점 모델이 바뀌면 다시 판정
+
     def test_judge_hash_covers_prompt_and_rule_meaning_only(self):
         self.write_rules()
         base = rsi_spec.load_spec()["judge_hash"]

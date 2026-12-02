@@ -47,6 +47,60 @@ class CommonTest(unittest.TestCase):
             self.assertEqual(rsi_common.kit_dir(), Path.home() / ".rsi-kit")
             self.assertEqual(rsi_common.claude_dir(), Path.home() / ".claude")
 
+    def test_log_goes_to_kit_dir(self):
+        rsi_common.log("어디에")
+        self.assertTrue((self.kit / "rsi.log").is_file())
+        self.assertFalse((self.claude / "hooks" / "rsi.log").exists())  # 옛 위치에는 쓰지 않는다
+
+    def test_codex_home_env_order(self):  # RSI_CODEX_HOME > CODEX_HOME > ~/.codex
+        with mock.patch.dict(os.environ, {"RSI_CODEX_HOME": str(self.kit / "a"), "CODEX_HOME": str(self.kit / "b")}):
+            self.assertEqual(rsi_common.codex_home(), self.kit / "a")
+            os.environ.pop("RSI_CODEX_HOME")
+            self.assertEqual(rsi_common.codex_home(), self.kit / "b")
+            os.environ.pop("CODEX_HOME")
+            self.assertEqual(rsi_common.codex_home(), Path.home() / ".codex")
+            # 설치가 --codex-home 으로 적어 둔 폴더(환경 변수가 없을 때)
+            (self.kit / "config.json").write_text(json.dumps({"codex_home": str(self.kit / "c")}), encoding="utf-8")
+            self.assertEqual(rsi_common.codex_home(), self.kit / "c")
+            os.environ["CODEX_HOME"] = str(self.kit / "b")
+            self.assertEqual(rsi_common.codex_home(), self.kit / "b")  # 환경 변수가 이긴다(Codex 와 같다)
+
+    def test_config_defaults_and_bad_values(self):
+        defaults = {"agents": ["claude"], "judge_backend": "claude", "judge_model": "haiku", "codex_exe": None}
+        self.assertEqual(rsi_common.config(), defaults)  # 파일 없음
+        cfg = self.kit / "config.json"
+        cfg.write_text("[1, 2]", encoding="utf-8")  # 객체가 아님
+        self.assertEqual(rsi_common.config(), defaults)
+        cfg.write_text(json.dumps({"agents": ["codex", "gemini", "claude", "codex"], "judge_backend": "gpt",
+                                   "judge_model": "  ", "codex_exe": 3, "other": 1}), encoding="utf-8")
+        self.assertEqual(rsi_common.config(), dict(defaults, agents=["claude", "codex"]))  # 아는 이름만, 정한 순서
+        cfg.write_text(json.dumps({"agents": "claude", "judge_backend": "codex"}), encoding="utf-8")
+        self.assertEqual(rsi_common.config(), dict(defaults, judge_backend="codex", judge_model=None))  # codex 는 기본 모델 없음
+        cfg.write_text(json.dumps({"agents": ["codex"], "judge_backend": "codex", "judge_model": " gpt-x ",
+                                   "codex_exe": " C:/x/codex.exe "}), encoding="utf-8")
+        self.assertEqual(rsi_common.config(), {"agents": ["codex"], "judge_backend": "codex", "judge_model": "gpt-x",
+                                               "codex_exe": "C:/x/codex.exe"})
+
+    def test_codex_exe_search_order(self):  # 설정 > PATH > (Windows) 앱 설치 폴더
+        exe = self.kit / "my-codex.exe"
+        exe.write_text("x", encoding="utf-8")
+        (self.kit / "config.json").write_text(json.dumps({"codex_exe": str(exe)}), encoding="utf-8")
+        with mock.patch.object(rsi_common.shutil, "which", return_value="/usr/bin/codex"):
+            self.assertEqual(rsi_common.codex_exe(), str(exe))
+            exe.unlink()  # 설정한 파일이 없으면 PATH
+            self.assertEqual(rsi_common.codex_exe(), "/usr/bin/codex")
+        app = self.kit / "local"
+        with mock.patch.object(rsi_common.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(app)}):
+            self.assertIsNone(rsi_common.codex_exe())
+            if os.name == "nt":  # 앱 설치 폴더는 Windows 에서만 본다. 가장 최근 버전을 고른다
+                old, new = app / "OpenAI/Codex/bin/1/codex.exe", app / "OpenAI/Codex/bin/2/codex.exe"
+                for i, p in enumerate((old, new)):
+                    p.parent.mkdir(parents=True)
+                    p.write_text("x", encoding="utf-8")
+                    os.utime(p, (1000 + i, 1000 + i))
+                self.assertEqual(rsi_common.codex_exe(), str(new))
+
     def test_vault_precedence(self):  # BRAIN_DIR > SECOND_BRAIN > config.json
         (self.sb_home / "config.json").write_text(
             json.dumps({"vault": str(self.sb_home / "cfgvault")}), encoding="utf-8")
@@ -110,12 +164,12 @@ class CommonTest(unittest.TestCase):
 
     def test_log_format(self):
         rsi_common.log("안녕")
-        text = (self.claude / "hooks" / "rsi.log").read_text(encoding="utf-8")
+        text = (self.kit / "rsi.log").read_text(encoding="utf-8")
         self.assertRegex(text, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[\d+\] 안녕\n$")
 
     def test_log_lone_surrogate_does_not_raise(self):
         rsi_common.log("깨진 \ud83d 글")
-        text = (self.claude / "hooks" / "rsi.log").read_text(encoding="utf-8")
+        text = (self.kit / "rsi.log").read_text(encoding="utf-8")
         self.assertIn("깨진 ? 글", text)
 
     def test_spawn_background_runs_script(self):

@@ -27,6 +27,24 @@ def window_start(reg_rule: dict) -> date:
     return _date(reg_rule["text_since"]) + timedelta(days=1)
 
 
+def agent_of(e: dict) -> str:
+    return e.get("agent") or "claude"  # 범용화 전 발췌는 Claude 것이다
+
+
+def agent_start(reg_rule: dict, agent: str) -> Optional[date]:
+    """그 에이전트 대화를 세기 시작하는 날: 사본에 문구가 들어간 날(since_by_agent) 다음 날.
+    since_by_agent 가 아직 없는 v1 항목은 Claude 만 text_since 다음 날부터(v1 과 같다). 날짜가 없으면 None(세지 않음)."""
+    since = reg_rule.get("since_by_agent")
+    if isinstance(since, dict):
+        return _date(since[agent]) + timedelta(days=1) if since.get(agent) else None
+    return window_start(reg_rule) if agent == "claude" else None
+
+
+def in_window(reg_rule: dict, e: dict) -> bool:
+    start = agent_start(reg_rule, agent_of(e))
+    return start is not None and _ex_date(e) >= start
+
+
 def _ex_date(e: dict) -> date:
     """발췌의 현지 날짜. ts 가 깨졌으면 date.min(어느 기간에도 들지 않음)."""
     try:
@@ -140,12 +158,19 @@ def _pending(spec: dict, registry: dict, excerpts: List[dict]) -> List[dict]:
     rules = active_rules(spec, registry)
     if not rules:
         return []
-    earliest = min(window_start(registry["rules"][rid]) for rid in rules)
+    earliest: Dict[str, date] = {}  # 에이전트마다 어느 규칙이든 세기 시작하는 가장 이른 날
+    for rid in rules:
+        reg = registry["rules"][rid]
+        for agent in rsi_common.AGENTS:
+            start = agent_start(reg, agent)
+            if start is not None and (agent not in earliest or start < earliest[agent]):
+                earliest[agent] = start
     done = _markers(spec["judge_hash"], "*") | _markers(spec["judge_hash"], "!")
     seen: Set[str] = set()
     out = []
     for e in excerpts:
-        if e.get("u") == "" or e["id"] in done or e["id"] in seen or _ex_date(e) < earliest:
+        first = earliest.get(agent_of(e))
+        if e.get("u") == "" or e["id"] in done or e["id"] in seen or first is None or _ex_date(e) < first:
             continue
         seen.add(e["id"])
         out.append(e)
@@ -181,7 +206,8 @@ def _valid_items(answer: dict, ex_keys: Dict[str, str], r_keys: Dict[str, str], 
 
 
 def _judge_batch(spec: dict, rules: Dict[str, dict], registry: dict, batch: List[dict]) -> List[dict]:
-    answer = extract_json(ask_model(spec["judge_prompt"], build_prompt(batch, rules, registry)))
+    answer = extract_json(ask_model(spec["judge_prompt"], build_prompt(batch, rules, registry),
+                                    model=spec.get("judge_model") or "haiku", backend=spec.get("judge_backend", "claude")))
     return _valid_items(answer, excerpt_keys(batch), rule_keys(rules), spec["judge_hash"])
 
 
@@ -238,13 +264,16 @@ def judge_pending(spec: dict, registry: dict, excerpts: List[dict]) -> Tuple[int
     return judged, len(pending) - judged - failed
 
 
-def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict],
-                 excerpts: List[dict], th: dict) -> dict:
-    start = window_start(reg_rule)
-    info = {e["id"]: e for e in excerpts if _ex_date(e) >= start}
+def zero_upper(n: int) -> Optional[float]:
+    """기회 n 세션에 교정 0 일 때 세션당 교정률의 단측 95% 정확 상한 1 - 0.05^(1/n). n=5 면 약 0.45."""
+    return 1 - 0.05 ** (1.0 / n) if n > 0 else None
+
+
+def _sessions(rule_id: str, rule: dict, judgments: List[dict], info: Dict[str, dict],
+              quotes: Optional[List[str]] = None) -> Tuple[Set[str], Set[str]]:
+    """info(발췌 id → 발췌) 안에서 규칙의 (교정 세션, 기회 세션). 교정이 난 세션은 기회에도 넣는다."""
     corr: Set[str] = set()
     opp: Set[str] = set()
-    quotes: List[str] = []
     for r in judgments:
         e = info.get(r.get("excerpt"))
         if r.get("rule") != rule_id or e is None:
@@ -252,23 +281,53 @@ def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict]
         if r.get("correction") == "yes":
             corr.add(e["session"])
             q = (r.get("quote") or "").strip()
-            if q and len(quotes) < 3:
+            if quotes is not None and q and len(quotes) < 3:
                 quotes.append(q[:QUOTE_MAX])
         if r.get("opportunity") == "yes":
             opp.add(e["session"])
     if (rule.get("opportunity") or {}).get("kind") == "tool":
-        opp = tool_opportunity_sessions(rule, excerpts, start)
-    opp |= corr
+        opp = tool_opportunity_sessions(rule, list(info.values()), date.min)
+    return corr, opp | corr
+
+
+def rule_verdict(rule_id: str, rule: dict, reg_rule: dict, judgments: List[dict],
+                 excerpts: List[dict], th: dict, cover_from: Optional[date] = None,
+                 agents: Optional[List[str]] = None) -> dict:
+    """규칙 하나의 판정. cover_from(판정 캐시가 덮는 가장 이른 날)을 주면 문구 적용 전 기간도 같은 방식으로 센다.
+
+    판정 뒤 기간은 에이전트마다 그 사본에 문구가 들어간 다음 날부터다(agent_start). 판정은 두 에이전트를 합쳐
+    하나만 내고, agents(설치한 에이전트)마다 교정·기회 세션 수를 by_agent 에 따로 남긴다(보여 주기만 한다).
+    적용 전 기간은 cover_from ~ 문구 적용일 전날이다. 적용일 당일은 앞뒤 어느 쪽에도 넣지 않는다(그날 나온
+    교정이 규칙을 만든 계기인 경우가 많다)."""
+    start = window_start(reg_rule)
+    info = {e["id"]: e for e in excerpts if in_window(reg_rule, e)}
+    quotes: List[str] = []
+    corr, opp = _sessions(rule_id, rule, judgments, info, quotes)
+    by_agent = {}
+    for agent in agents or ["claude"]:
+        sub = {k: e for k, e in info.items() if agent_of(e) == agent}
+        a_corr, a_opp = _sessions(rule_id, rule, judgments, sub)
+        by_agent[agent] = {"correction_sessions": len(a_corr), "opportunity_sessions": len(a_opp)}
     if len(corr) >= th["recur_sessions"]:
         verdict = "재발"
     elif corr:  # 교정은 있었지만 recur_sessions 에 못 미침(기본값 2 에서는 1개)
         verdict = "관찰"
     elif len(opp) >= th["kept_opportunity_sessions"]:
-        verdict = "지켜짐"
+        verdict = "교정 없음"  # 기회는 충분했는데 지적이 없었다. 지켜졌다는 증거는 아니다(상한을 함께 낸다)
     else:
         verdict = "판단 불가"
+    before = None
+    end = start - timedelta(days=2)  # 문구 적용일 전날
+    if cover_from is not None and cover_from <= end:
+        binfo = {e["id"]: e for e in excerpts if cover_from <= _ex_date(e) <= end}
+        bcorr, bopp = _sessions(rule_id, rule, judgments, binfo)
+        before = {"from": cover_from.isoformat(), "to": end.isoformat(),
+                  "correction_sessions": len(bcorr), "opportunity_sessions": len(bopp),
+                  "rate": len(bcorr) / len(bopp) if bopp else None}
     return {"verdict": verdict, "correction_sessions": len(corr), "opportunity_sessions": len(opp),
-            "quotes": quotes, "text_since": reg_rule.get("text_since")}
+            "rate": len(corr) / len(opp) if opp else None,
+            "upper95": zero_upper(len(opp)) if not corr else None,
+            "before": before, "quotes": quotes, "text_since": reg_rule.get("text_since"), "by_agent": by_agent}
 
 
 def recommend(rule: dict, verdict: dict) -> Optional[str]:
@@ -288,9 +347,13 @@ def run_judge(calib: dict) -> dict:
     h = spec["judge_hash"]
     judgments = [r for r in rsi_common.read_jsonl(_cache_path())
                  if r.get("judge_hash") == h and r.get("rule") not in ("*", "!")]
+    judged = _markers(h, "*")
+    days = [d for d in (_ex_date(e) for e in excerpts if e["id"] in judged) if d > date.min]
+    cover_from = min(days) if days else None  # 판정 캐시가 덮는 가장 이른 날(문구 적용 전 비교의 시작)
     out_rules = {}
+    agents = rsi_common.config()["agents"]
     for rid, rule in rules.items():
-        v = rule_verdict(rid, rule, registry["rules"][rid], judgments, excerpts, spec["thresholds"])
+        v = rule_verdict(rid, rule, registry["rules"][rid], judgments, excerpts, spec["thresholds"], cover_from, agents)
         v["recommend"] = recommend(rule, v)
         v["enforced_by"] = rule.get("enforced_by")
         out_rules[rid] = v
@@ -300,7 +363,7 @@ def run_judge(calib: dict) -> dict:
         "judge_hash": h,
         "calibrated": bool(calib.get("calibrated")),
         "agreement": calib.get("agreement"),
-        "progress": {"judged": len(_markers(h, "*")), "pending": len(_pending(spec, registry, excerpts)),
+        "progress": {"judged": len(judged), "pending": len(_pending(spec, registry, excerpts)),
                      "failed": len(_markers(h, "!"))},
         "rules": out_rules,
     }

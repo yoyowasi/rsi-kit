@@ -26,6 +26,22 @@ CLAUDE_MD = """# 개인 규칙
 <!-- brain:end -->
 """
 
+# 볼트 원본(세컨드 브레인 킷 형식). 판정할 규칙은 여기서 읽고, CLAUDE_MD 는 Claude 사본이다
+SOURCE = """---
+type: system
+tags: []
+created: 2026-11-27T11:20
+---
+# 배운 규칙 (dream)
+<!-- dream-last-id: 6 -->
+
+## 전역
+- [L01] 작업을 끝내면 보고에 바꾼 파일을 모두 적는다.
+  - 출처: 옮김 2026-11-27
+- [L06] 병합은 검사가 모두 통과한 뒤에만 한다.
+  - 출처: 옮김 2026-11-27
+"""
+
 DREAM = """---
 type: dream
 tags: []
@@ -82,6 +98,8 @@ class CliBase(unittest.TestCase):
         (proj / "aaaaaaaa.jsonl").write_text(transcript("a", "2026-11-20", "체크 확인 안 했네"), encoding="utf-8")
         (proj / "bbbbbbbb.jsonl").write_text(transcript("b", "2026-11-21", "체크 안 보고 병합했네"), encoding="utf-8")
         (self.vault / "90_Archive" / "2026-10-27 dream 규칙 제안.md").write_text(DREAM, encoding="utf-8")
+        (self.vault / "99_System").mkdir()
+        (self.vault / "99_System" / "배운 규칙.md").write_text(SOURCE, encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -122,7 +140,7 @@ class CliBase(unittest.TestCase):
         return n
 
     def log_text(self):
-        p = self.claude / "hooks" / "rsi.log"
+        p = self.kit / "rsi.log"
         return p.read_text(encoding="utf-8") if p.exists() else ""
 
     def state(self):
@@ -269,6 +287,47 @@ class CliTests(CliBase):
         r = self.run_cmd("hook-session-start")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(list(self.kit.iterdir()), [])
+        self.assertEqual(r.stdout, "")  # 원본이 있으면 세션 맥락에 아무것도 넣지 않는다
+
+    def remove_source(self):
+        (self.vault / "99_System" / "배운 규칙.md").unlink()
+
+    def test_status_says_source_missing_and_registry_kept(self):
+        self.assertEqual(self.run_cmd("collect").returncode, 0)
+        rules = json.loads((self.kit / "registry.json").read_text(encoding="utf-8"))["rules"]
+        self.assertEqual(sorted(rules), ["L01", "L06"])
+        self.assertEqual(rules["L01"]["since_by_agent"], {"claude": rules["L01"]["text_since"]})
+        self.remove_source()
+        r = self.run_cmd("collect")
+        self.assertIn("규칙 원본", r.stdout)
+        after = json.loads((self.kit / "registry.json").read_text(encoding="utf-8"))["rules"]
+        self.assertEqual(after, rules)  # 원본이 잠깐 없어도 규칙을 '사라짐'으로 찍지 않는다
+        self.assertIn("규칙 원본", self.run_cmd("status").stdout)
+        self.assertIn("second-brain-kit", self.run_cmd("status").stdout)
+
+    def test_empty_source_keeps_registry_and_status_says_so(self):
+        # 원본 파일은 있는데 규칙이 하나도 안 읽힘(비었거나 반쯤 쓴 파일): 대장을 건드리지 않고 status 에 알린다
+        self.assertEqual(self.run_cmd("collect").returncode, 0)
+        rules = json.loads((self.kit / "registry.json").read_text(encoding="utf-8"))["rules"]
+        (self.vault / "99_System" / "배운 규칙.md").write_text("", encoding="utf-8")
+        self.assertEqual(self.run_cmd("collect").returncode, 0)
+        self.assertEqual(json.loads((self.kit / "registry.json").read_text(encoding="utf-8"))["rules"], rules)
+        self.assertIn("규칙을 하나도 읽지 못해", self.run_cmd("status").stdout)
+
+    def test_init_without_source_exits_1(self):
+        self.remove_source()
+        r = self.run_cmd("init")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("규칙 원본", r.stdout)
+        self.assertFalse((self.kit / "spec" / "rules.draft.json").exists())
+
+    def test_hook_notice_source_missing_once_a_day(self):
+        self.remove_source()
+        first = self.run_cmd("hook-session-start")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("[rsi] 규칙 원본", first.stdout)
+        second = self.run_cmd("hook-session-start")
+        self.assertEqual(second.stdout, "")  # 같은 날 두 번째 세션에는 다시 알리지 않는다
 
 
 class JudgeAttemptTests(CliBase):
@@ -318,6 +377,34 @@ class DueTests(unittest.TestCase):
         self.assertEqual(rsi._due(st, d, True, 7), (False, False))
         st = {"last_collect": "2026-11-22", "last_judge": "2026-11-16"}
         self.assertEqual(rsi._due(st, d, True, 7), (True, True))
+
+    def test_status_shows_agent_counts(self):
+        rec = {"verdict": "재발", "correction_sessions": 2, "opportunity_sessions": 12, "rate": 2 / 12,
+               "by_agent": {"claude": {"correction_sessions": 1, "opportunity_sessions": 9},
+                            "codex": {"correction_sessions": 1, "opportunity_sessions": 3}}}
+        self.assertTrue(rsi._status_rule(rec).endswith(" · Claude 1/9 · Codex 1/3"))
+        rec["by_agent"] = {"claude": rec["by_agent"]["claude"]}
+        self.assertNotIn("Claude", rsi._status_rule(rec))  # 에이전트 하나면 합친 수와 같아 붙이지 않는다
+
+
+class JudgeBackendTests(CliBase):
+    def test_codex_without_model_stops_before_model_call(self):
+        self.put_spec()
+        (self.kit / "config.json").write_text(json.dumps({"judge_backend": "codex"}), encoding="utf-8")
+        self.assertEqual(self.run_cmd("collect").returncode, 0)
+        r = self.run_cmd("judge", RSI_CODEX_EXE=json.dumps([sys.executable, "-c", "raise SystemExit(9)"]))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("채점 모델이 없습니다", r.stdout)
+        self.assertIsNone(self.state().get("last_judge"))  # 시도로 치지 않는다(설정을 고치면 바로 다시)
+        self.assertFalse((self.kit / "judgments.jsonl").exists())
+
+    def test_login_hint_follows_backend(self):
+        state = self.kit / "state.json"
+        state.write_text(json.dumps({"auth": "2026-12-02T09:00"}), encoding="utf-8")
+        self.assertIn("claude auth login", self.run_cmd("status").stdout)
+        (self.kit / "config.json").write_text(json.dumps({"judge_backend": "codex", "judge_model": "gpt-x"}),
+                                              encoding="utf-8")
+        self.assertIn("codex login", self.run_cmd("status").stdout)
 
 
 if __name__ == "__main__":
