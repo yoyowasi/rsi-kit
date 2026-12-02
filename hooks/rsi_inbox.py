@@ -210,6 +210,23 @@ def _progress_line(day: date, verdicts: dict) -> str:
         prog.get("pending", 0), prog.get("failed", 0))
 
 
+AGENT_LABEL = {"claude": "Claude", "codex": "Codex"}
+
+
+def agent_columns(rules: dict) -> List[str]:
+    """에이전트 열을 둘 에이전트. 판정에 에이전트가 둘 이상 있을 때만 둔다(하나뿐이면 합친 수와 같아 겹친다)."""
+    seen = {a for rec in rules.values() for a in (rec.get("by_agent") or {})}
+    agents = [a for a in rsi_common.AGENTS if a in seen]
+    return agents if len(agents) > 1 else []
+
+
+def agent_count(rec: dict, agent: str) -> str:
+    one = (rec.get("by_agent") or {}).get(agent)
+    if not isinstance(one, dict):
+        return "-"
+    return "%s/%s" % (one.get("correction_sessions", 0), one.get("opportunity_sessions", 0))
+
+
 def render(day: date, verdicts: dict, removes: List[dict], hooks: List[dict], review_line: Optional[str],
            unregistered: List[dict], registry: dict, excerpt_count: int, spec_changed: bool,
            history: Dict[str, str], spec_rules: Optional[dict] = None) -> str:
@@ -233,13 +250,15 @@ def render(day: date, verdicts: dict, removes: List[dict], hooks: List[dict], re
                   "- 규칙: (뺌)",
                   "- 이유: 재발: 서로 다른 세션 %d개에서 같은 교정 · %s" % (rec.get("correction_sessions") or 0, reason),
                   "- 근거: " + _quote_line(rec, not calibrated), ""]
+    agents = agent_columns(rules)
     if hooks:
         lines.append("## hook 후보")
         for it in hooks:
             q = _quotes(it["rec"])
-            lines.append("- [%s] 종류: %s — 재발 %d개 세션 · %s" % (
+            both = " · Claude·Codex 둘 다에 걸어야 함" if it["enforce"] == "pretooluse" and len(agents) > 1 else ""
+            lines.append("- [%s] 종류: %s — 재발 %d개 세션 · %s%s" % (
                 it["id"], it["enforce"], it["rec"].get("correction_sessions") or 0,
-                '"%s"' % q[0] if q else "-"))
+                '"%s"' % q[0] if q else "-", both))
         lines.append("")
     if review_line:
         lines += ["## 확인할 판정", review_line, ""]
@@ -251,16 +270,21 @@ def render(day: date, verdicts: dict, removes: List[dict], hooks: List[dict], re
             draft = json.dumps(draft_rule(u["id"], text), ensure_ascii=False, separators=(",", ":"))
             lines.append("- [%s] %s — %s" % (u["id"], text, draft))
         lines.append("")
-    lines += ["## 전체 판정표", "| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | 문구 적용일 | 지난 제안·결정 |",
-              "|---|---|---|---|---|---|---|"]
+    head = ["규칙", "판정", "교정 세션", "기회 세션", "교정률"] + ["%s 교정/기회" % AGENT_LABEL[a] for a in agents] \
+        + ["문구 적용일", "지난 제안·결정"]
+    lines += ["## 전체 판정표", "| %s |" % " | ".join(head), "|" + "---|" * len(head)]
     for rid, rec in rules.items():
         last = "hook으로 강제 중" if rec.get("enforced_by") else history.get(rid)
-        lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
-            _cell(rid), _cell(rec.get("verdict")), _cell(rec.get("correction_sessions")),
-            _cell(rec.get("opportunity_sessions")), rate_text(rec), _cell(rec.get("text_since")), _cell(last)))
+        cells = [_cell(rid), _cell(rec.get("verdict")), _cell(rec.get("correction_sessions")),
+                 _cell(rec.get("opportunity_sessions")), rate_text(rec)] \
+            + [agent_count(rec, a) for a in agents] + [_cell(rec.get("text_since")), _cell(last)]
+        lines.append("| %s |" % " | ".join(cells))
     lines.append("")
     lines.append("> 교정률 = 교정 세션 ÷ 기회 세션. 교정이 0 이면 괄호 안은 세션당 교정률의 단측 95% 상한이다"
                  "(지적되지 않은 위반은 세지 않는다).")
+    if agents:
+        lines.append("> 판정은 두 에이전트를 합쳐 하나다. 에이전트 열은 어느 쪽에서 교정이 나왔는지 보여 주기만 한다"
+                     "(각 에이전트는 자기 사본에 문구가 들어간 다음 날부터 센다).")
     lines.append("")
     before = _before_rows(rules)
     if before:

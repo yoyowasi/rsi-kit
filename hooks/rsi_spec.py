@@ -99,6 +99,7 @@ def _read_bytes(path: Path) -> bytes:
 
 def load_spec() -> dict:
     d = spec_dir()
+    cfg = rsi_common.config()  # 채점 도구·모델(설치가 ~/.rsi-kit/config.json 에 쓴다)
     rules_path = d / "rules.json"
     raw_rules = _read_bytes(rules_path)
     if not raw_rules:
@@ -139,17 +140,25 @@ def load_spec() -> dict:
         "thresholds": thresholds,
         "judge_prompt": prompt,
         "hash": hashlib.sha256(raw_rules + raw_thr + raw_prompt).hexdigest()[:12],
-        "judge_hash": judge_hash(prompt, data["rules"]),
+        "judge_hash": judge_hash(prompt, data["rules"], cfg["judge_backend"], cfg["judge_model"]),
         "prompt_hash": hashlib.sha256(raw_prompt).hexdigest()[:12],
+        "judge_backend": cfg["judge_backend"],
+        "judge_model": cfg["judge_model"],
     }
 
 
-def judge_hash(prompt: str, rules: dict) -> str:
-    """판정 캐시 키: 모델 답을 바꾸는 것(판정 프롬프트, 규칙별 correction·opportunity)만 넣는다.
-    thresholds·enforced_by·no_exceptions·enforce·type 을 고쳐도 다시 판정하지 않는다. 전체 hash 는 표시용."""
+DEFAULT_JUDGE = ("claude", "haiku")  # v1 의 고정 채점 모델. 이 값이면 judge_hash 가 v1 과 같다
+
+
+def judge_hash(prompt: str, rules: dict, backend: str = "claude", model=None) -> str:
+    """판정 캐시 키: 모델 답을 바꾸는 것(판정 프롬프트, 규칙별 correction·opportunity, 채점 모델)만 넣는다.
+    thresholds·enforced_by·no_exceptions·enforce·type 을 고쳐도 다시 판정하지 않는다. 전체 hash 는 표시용.
+    채점 모델은 v1 기본값(claude/haiku)이 아닐 때만 넣는다: 기본값이면 v1 캐시를 그대로 이어 쓴다."""
     meaning = {rid: {"correction": r.get("correction"), "opportunity": r.get("opportunity")}
                for rid, r in rules.items()}
     text = prompt + "\n" + json.dumps(meaning, ensure_ascii=False, sort_keys=True)
+    if (backend, model or "haiku") != DEFAULT_JUDGE:
+        text += "\n" + "%s/%s" % (backend, model or "")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 

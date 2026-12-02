@@ -1,29 +1,37 @@
 #!/usr/bin/env bash
-# Installs the RSI kit hooks for Claude Code: copies hooks/rsi*.py to <claude dir>/hooks
-# and registers two hook groups (SessionStart, PreToolUse) in settings.json.
-# Usage: bash install.sh [--claude-dir DIR] [--remove]
-# --remove only removes the settings.json registration (files and ~/.rsi-kit are left alone).
-# settings.json is edited only when needed, after a .bak-<timestamp> copy.
+# Installs the RSI kit for Claude Code and/or Codex: copies the hooks to ~/.rsi-kit/hooks, writes ~/.rsi-kit/config.json
+# and registers two hooks (session start, lock) for the agents you pick. second-brain-kit (a vault) must be installed
+# first: https://github.com/yoyowasi/second-brain-kit
+# It finds Python 3.9+ and runs tools/setup.py, which detects your setup, asks a few questions, shows what will
+# change and applies it.
+# Usage: bash install.sh [--yes] [--agents claude,codex] [--judge-backend claude|codex] [--judge-model NAME] [--remove]
+# --yes answers no questions (defaults: previous ~/.rsi-kit/config.json, then ~/.second-brain/config.json, then detected).
+# --agents skips the first question. --judge-backend and --judge-model preset the judge. --remove only unregisters the
+# hooks from both agents (files and ~/.rsi-kit are never deleted). Files are edited only after a .bak-<timestamp> copy.
+# Exit codes are setup.py's: 0 ok or cancelled, 2 input or prerequisite error, 3 some step failed, 1 other stop.
 set -euo pipefail
 
 kit="$(cd "$(dirname "$0")" && pwd)"
-claude="$HOME/.claude"
-remove=0
+action=install
+flags=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --remove) remove=1; shift ;;
-    --claude-dir) [ $# -ge 2 ] || { echo "--claude-dir needs a value" >&2; exit 1; }; claude="$2"; shift 2 ;;
-    *) echo "Unknown option: $1 (use --claude-dir DIR, --remove)" >&2; exit 1 ;;
+    --yes) flags+=("$1") ;;
+    --agents=*|--judge-backend=*|--judge-model=*) flags+=("${1%%=*}" "${1#*=}") ;;
+    --agents|--judge-backend|--judge-model)
+      [ $# -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+      flags+=("$1" "$2"); shift ;;
+    --remove) action=remove ;;
+    *) echo "Unknown option: $1 (use --yes, --agents, --judge-backend, --judge-model, --remove)" >&2; exit 1 ;;
   esac
+  shift
 done
 
 py=python3; python3 -c "" 2>/dev/null || py=python   # Windows Git Bash: python3 may be a Store alias
 "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
   { echo "Python 3.9+ not found as $py. Install it and run again." >&2; exit 1; }
 
-if [ "$remove" -eq 1 ]; then
-  "$py" "$kit/tools/setup.py" remove --claude-dir "$claude"
-else
-  "$py" "$kit/tools/setup.py" install --python "$py" --claude-dir "$claude"
-  echo "Next: $py \"$claude/hooks/rsi.py\" init   (then review ~/.rsi-kit/spec/rules.draft.json and rename it to rules.json)"
-fi
+# stdin stays attached so the questions work in a real terminal. setup.py's exit code is passed through unchanged
+code=0
+"$py" "$kit/tools/setup.py" "$action" --python "$py" --home "$HOME" --claude-dir "$HOME/.claude" ${flags[@]+"${flags[@]}"} || code=$?
+exit "$code"

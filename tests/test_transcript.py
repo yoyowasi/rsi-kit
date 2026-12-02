@@ -232,6 +232,180 @@ class TranscriptTest(unittest.TestCase):
                          ["2026-10-31T23:00:00+09:00", "2026-11-30T10:00:00+09:00", "2026-12-02T09:00:00+09:00"])
         self.assertEqual(len(rsi_transcript.load_excerpts(date(2026, 11, 1))), 2)
 
+    def test_old_excerpt_rows_read_as_claude(self):
+        path = self.kit / "excerpts" / "2026-11.jsonl"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"id": "x", "ts": "2026-11-30T10:00:00+09:00", "u": "u", "tools": []}) + "\n",
+                        encoding="utf-8")
+        self.assertEqual(rsi_transcript.load_excerpts(date(2026, 11, 1))[0]["agent"], "claude")
+        self.put_session("C--dev-Study", "s1", jl(user("2026-11-20T01:00:00.000Z", "안녕")))
+        self.assertEqual({r["agent"] for r in rsi_transcript.collect(0)}, {"claude"})
+
+
+# ---------------------------------------------------------------- Codex
+
+def meta(ts, cwd="C:\\dev\\Study"):
+    return {"timestamp": ts, "type": "session_meta", "payload": {"id": "t", "cwd": cwd}}
+
+
+def cmsg(ts, role, text):
+    kind = "input_text" if role == "user" else "output_text"
+    return {"timestamp": ts, "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}}
+
+
+def ccall(ts, **payload):
+    return {"timestamp": ts, "type": "response_item", "payload": payload}
+
+
+# 데스크톱 앱 코드 모드 JS(2026-12-01 실측 모양). \n·\\ 는 JS 글자열 안의 이스케이프 글자 그대로다
+CODE_MODE = (r'const r=await tools.exec_command({cmd:"gh pr merge 3 --squash", workdir:"C:\\dev"});' "\n"
+             r'text(await tools.apply_patch("*** Begin Patch\n*** Update File: C:/x/a.py\n@@\n-a\n+b\n'
+             r'*** Add File: C:\\x\\new.txt\n+hi\n*** End Patch"));' "\n"
+             r'await tools.web__run({q:"x"});')
+
+
+class CodexTranscriptTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.kit, self.claude, self.codex, self.sb = root / "kit", root / "claude", root / "codex", root / "sb"
+        for p in (self.kit, self.claude, self.codex, self.sb):
+            p.mkdir()
+        patcher = mock.patch.dict(os.environ, {
+            "RSI_KIT_HOME": str(self.kit), "RSI_CLAUDE_DIR": str(self.claude), "RSI_CODEX_HOME": str(self.codex),
+            "SECOND_BRAIN_HOME": str(self.sb)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def rollout(self, name, *objs):
+        path = self.codex / "sessions" / (name + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(jl(*objs), encoding="utf-8")
+        return path
+
+    def db(self, rows):
+        import sqlite3
+        con = sqlite3.connect(str(self.codex / "state_5.sqlite"))
+        con.execute("CREATE TABLE threads (id TEXT, rollout_path TEXT, cwd TEXT, updated_at INTEGER, source TEXT, "
+                    "agent_role TEXT)")
+        con.executemany("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)", rows)
+        con.commit()
+        con.close()
+
+    def use_agents(self, *agents):
+        (self.kit / "config.json").write_text(json.dumps({"agents": list(agents)}), encoding="utf-8")
+
+    def test_code_mode_no_phantom_calls(self):
+        # 최종 검토 지적: cmd 가 변수면 뒤 호출의 command 를 가져오거나, 글자열 안의 "tools.apply_patch(" 를 호출로 셌다
+        code = ('await tools.exec_command({cmd: c, workdir: "C:/x"});\n'
+                'const note = "다음엔 tools.apply_patch( 를 쓴다";\n'
+                'await tools.web__run({query: "x", command: "rm -rf build"});')
+        self.assertEqual(rsi_transcript._code_mode_tools(code),
+                         [{"name": "Bash", "arg": ""}, {"name": "web__run", "arg": ""}])
+        nested = 'await tools.exec_command({cmd: ["a", "b"].join(" ") + "(" , timeout: f(1)}); await tools.wait({ms: 1});'
+        self.assertEqual([t["name"] for t in rsi_transcript._code_mode_tools(nested)], ["Bash", "wait"])
+
+    def test_codex_code_mode_tools_normalized(self):
+        path = self.rollout("r1", meta("2026-12-01T07:00:00.000Z"),
+                            cmsg("2026-12-01T07:00:01.000Z", "user", "PR 머지해줘"),
+                            ccall("2026-12-01T07:00:05.000Z", type="custom_tool_call", name="exec", input=CODE_MODE),
+                            cmsg("2026-12-01T07:00:09.000Z", "assistant", "머지했습니다."),
+                            cmsg("2026-12-01T07:00:30.000Z", "user", "체크 확인 안 했잖아"))
+        rows, cwd = rsi_transcript.parse_codex_rollout(path, "thread-1")
+        self.assertEqual(cwd, "C:\\dev\\Study")
+        self.assertEqual([r["u"] for r in rows], ["PR 머지해줘", "체크 확인 안 했잖아"])
+        second = rows[1]
+        self.assertEqual(second["tools"], [{"name": "Bash", "arg": "gh pr merge 3 --squash"},
+                                           {"name": "Edit", "arg": "C:/x/a.py"},
+                                           {"name": "Edit", "arg": "C:\\x\\new.txt"},  # \new 에서 끊기지 않는다
+                                           {"name": "web__run", "arg": ""}])
+        self.assertEqual((second["a_tail"], second["agent"], second["session"], second["project"]),
+                         ("머지했습니다.", "codex", "thread-1", "Study"))
+        self.assertTrue(second["id"].startswith("2026-12-01T07:00:30Z:"))
+
+    def test_codex_function_call_tools_normalized(self):
+        patch = "*** Begin Patch\n*** Update File: C:\\work\\notes.md\n@@\n-a\n+b\n*** End Patch"
+        path = self.rollout("r2", cmsg("2026-12-01T07:00:01.000Z", "user", "고쳐줘"),
+                            ccall("2026-12-01T07:00:02.000Z", type="function_call", name="shell",
+                                  arguments=json.dumps({"command": ["bash", "-lc", "rm -rf build"]})),
+                            ccall("2026-12-01T07:00:03.000Z", type="function_call", name="apply_patch",
+                                  arguments=json.dumps({"input": patch})),
+                            ccall("2026-12-01T07:00:04.000Z", type="custom_tool_call", name="apply_patch", input=patch),
+                            ccall("2026-12-01T07:00:05.000Z", type="local_shell_call",
+                                  action={"type": "exec", "command": ["git", "status"]}))
+        rows, _ = rsi_transcript.parse_codex_rollout(path, "t")
+        self.assertEqual(len(rows), 2)  # 사람 말 하나 + 끝에 남은 도구 묶음
+        self.assertEqual(rows[1]["u"], "")
+        self.assertEqual(rows[1]["tools"], [{"name": "Bash", "arg": "bash -lc rm -rf build"},
+                                            {"name": "Edit", "arg": "C:\\work\\notes.md"},
+                                            {"name": "Edit", "arg": "C:\\work\\notes.md"},
+                                            {"name": "Bash", "arg": "git status"}])
+
+    def test_code_mode_command_forms(self):
+        code = (r'await tools.exec_command({cmd:String.raw`dir C:\temp\new`, workdir:"C:/x"});'
+                r"await tools.exec_command({cmd:'git status'});"
+                r'await tools.exec_command({cmd:command, workdir:"C:/x"});'
+                r'await tools.exec_command({"command":"ls -la"});')
+        self.assertEqual(rsi_transcript._code_mode_tools(code), [
+            {"name": "Bash", "arg": "dir C:\\temp\\new"},  # String.raw 는 \t·\n 을 풀지 않는다
+            {"name": "Bash", "arg": "git status"},
+            {"name": "Bash", "arg": ""},  # 변수: 호출은 있었지만 명령은 모른다
+            {"name": "Bash", "arg": "ls -la"}])
+
+    def test_unparsed_exec_creates_no_tool(self):
+        path = self.rollout("r3", cmsg("2026-12-01T07:00:01.000Z", "user", "봐줘"),
+                            ccall("2026-12-01T07:00:02.000Z", type="custom_tool_call", name="exec",
+                                  input="const x = 1 + 2; text(String(x));"),
+                            ccall("2026-12-01T07:00:03.000Z", type="custom_tool_call", name="exec", input=None))
+        rows, _ = rsi_transcript.parse_codex_rollout(path, "t")
+        self.assertEqual([r["u"] for r in rows], ["봐줘"])  # 읽지 못한 코드에서 도구 호출을 만들어 내지 않는다
+
+    def test_codex_context_blocks_removed(self):
+        injected = ("# AGENTS.md instructions for C:\\dev\n<INSTRUCTIONS>\n규칙\n</INSTRUCTIONS>\n"
+                    "<environment_context>\n<cwd>C:\\dev</cwd>\n</environment_context>")
+        path = self.rollout("r4", cmsg("2026-12-01T07:00:01.000Z", "user", injected),
+                            cmsg("2026-12-01T07:00:02.000Z", "user",
+                                 "<environment_context>x</environment_context>\n## My request for Codex:\n진짜 요청"),
+                            cmsg("2026-12-01T07:00:03.000Z", "developer", "지침"))
+        rows, _ = rsi_transcript.parse_codex_rollout(path, "t")
+        self.assertEqual([r["u"] for r in rows], ["진짜 요청"])
+
+    def test_codex_threads_filters_source_and_excludes(self):
+        keep = self.rollout("keep", cmsg("2026-12-01T07:00:01.000Z", "user", "남는 말"))
+        other = self.rollout("other", cmsg("2026-12-01T07:00:01.000Z", "user", "빠지는 말"))
+        private = Path(self.tmp.name) / "private"  # 어느 OS 에서나 경로로 읽히게 임시 폴더 아래
+        (self.sb / "config.json").write_text(json.dumps({"journal_exclude": [str(private)]}), encoding="utf-8")
+        self.db([("a", str(keep), "C:\\dev\\Study", 200, "vscode", None),
+                 ("b", str(other), "C:\\dev\\Study", 200, "exec", None),            # codex exec(채점 등)
+                 ("c", str(other), "C:\\dev\\Study", 200, "vscode", "worker"),      # 하위 에이전트
+                 ("d", str(other), str(private / "x"), 200, "cli", None),           # 제외 폴더
+                 ("e", str(other), "C:\\dev\\Study", 50, "cli", None),              # since 전
+                 ("f", str(other) + ".zst", "C:\\dev\\Study", 200, "cli", None)])   # 압축된 옛 대화
+        self.use_agents("codex")
+        self.assertEqual([t["id"] for t in rsi_transcript.codex_threads(100)], ["a", "d", "f"])
+        rows = rsi_transcript.collect(100)
+        self.assertEqual([(r["u"], r["agent"], r["session"]) for r in rows], [("남는 말", "codex", "a")])
+
+    def test_codex_missing_db_is_empty(self):
+        self.assertEqual(rsi_transcript.codex_threads(0), [])
+        (self.codex / "state_5.sqlite").write_text("not a database", encoding="utf-8")
+        self.assertEqual(rsi_transcript.codex_threads(0), [])  # 깨진 DB 도 멈추지 않는다
+
+    def test_collect_only_configured_agents_and_dedupes(self):
+        claude_path = self.claude / "projects" / "C--dev-Study" / "s1.jsonl"
+        claude_path.parent.mkdir(parents=True)
+        claude_path.write_text(jl(user("2026-12-01T01:00:00.000Z", "클로드 말")), encoding="utf-8")
+        r = self.rollout("r", cmsg("2026-12-01T07:00:01.000Z", "user", "코덱스 말"))
+        self.db([("a", str(r), "C:\\dev\\Study", 200, "vscode", None)])
+        self.assertEqual([x["u"] for x in rsi_transcript.collect(0)], ["클로드 말"])  # 기본은 Claude 만
+        self.use_agents("claude", "codex")
+        rows = rsi_transcript.collect(0)
+        self.assertEqual(sorted((x["agent"], x["u"]) for x in rows), [("claude", "클로드 말"), ("codex", "코덱스 말")])
+        self.assertEqual(rsi_transcript.store_excerpts(rows), 2)
+        self.assertEqual(rsi_transcript.store_excerpts(rsi_transcript.collect(0)), 0)  # 다시 읽어도 겹치지 않는다
+
 
 if __name__ == "__main__":
     unittest.main()

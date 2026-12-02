@@ -157,11 +157,90 @@ class GuardTest(unittest.TestCase):
         r = self.run_guard(codecs.BOM_UTF8 + json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}}).encode())
         self.assertEqual((r.returncode, r.stdout), (0, b""))
         self.run_guard(b"SECRET-RAW-INPUT " + b"x" * 500)
-        logf = Path(self.tmp) / "hooks" / "rsi.log"
+        logf = Path(self.tmp) / "rsi.log"
         self.assertTrue(logf.exists())
         txt = logf.read_text(encoding="utf-8")
         self.assertNotIn("SECRET-RAW-INPUT", txt)
         self.assertLess(len(txt), 400)
+
+    # ---------------------------------------------------------------- 범용화: 새 위치·Codex 입력
+
+    @staticmethod
+    def patch(*lines):
+        return "\n".join(("*** Begin Patch",) + lines + ("*** End Patch",))
+
+    def test_codex_apply_patch_spec_blocked(self):
+        for line in ["*** Update File: C:/Users/x/.rsi-kit/spec/rules.json",
+                     r"*** Add File: C:\Users\x\.rsi-kit\hooks\rsi_new.py",
+                     "*** Delete File: /c/Users/x/.claude/hooks/rsi_judge.py",
+                     "*** Update File: ~/.rsi-kit/spec/thresholds.json\r"]:
+            self.assertIsNotNone(guard.blocked("apply_patch", {"command": self.patch(line, "@@", "-a", "+b")}), line)
+        self.assertIsNone(guard.blocked("apply_patch", {"command": self.patch("*** Update File: C:/dev/x.py", "+b")}))
+
+    def test_codex_apply_patch_draft_allowed(self):
+        p = self.patch("*** Update File: C:/Users/x/.rsi-kit/spec/rules.draft.json", "+x")
+        self.assertIsNone(guard.blocked("apply_patch", {"command": p}))
+
+    def test_codex_apply_patch_move_into_hooks_blocked(self):
+        p = self.patch("*** Update File: C:/dev/evil.py", "*** Move to: C:/Users/x/.rsi-kit/hooks/rsi_judge.py", "+x")
+        self.assertIsNotNone(guard.blocked("apply_patch", {"command": p}))
+
+    def test_codex_apply_patch_relative_path_uses_cwd(self):
+        p = self.patch("*** Update File: spec/rules.json", "+x")
+        self.assertIsNotNone(guard.blocked("apply_patch", {"command": p}, cwd=r"C:\Users\x\.rsi-kit"))
+        self.assertIsNone(guard.blocked("apply_patch", {"command": p}, cwd=r"C:\dev\proj"))
+        r = self.run_guard(json.dumps({"tool_name": "apply_patch", "cwd": r"C:\Users\x\.rsi-kit",
+                                       "tool_input": {"command": p}}))
+        self.assertEqual(json.loads(r.stdout.decode("utf-8")), DENY)  # hook 입력의 cwd 를 쓴다
+
+    def test_codex_bash_new_hooks_path_blocked(self):
+        for c in ["cat ~/.rsi-kit/hooks/rsi_judge.py", r"Set-Content $env:USERPROFILE\.rsi-kit\hooks\rsi.py x",
+                  "rm -rf ~/.rsi-kit/hooks", "cp evil.py ~/.rsi-kit/hooks/"]:
+            self.assertIsNotNone(guard.blocked("Bash", {"command": c}), c)
+
+    def test_cli_allowed_for_new_path(self):
+        for c in ['py -3 "$HOME/.rsi-kit/hooks/rsi.py" status', "python3 ~/.rsi-kit/hooks/rsi.py collect",
+                  r"python C:\Users\x\.rsi-kit\hooks\rsi.py judge"]:
+            self.assertIsNone(guard.blocked("Bash", {"command": c}), c)
+        for c in ['py -3 "$HOME/.rsi-kit/hooks/rsi.py" status; rm ~/.rsi-kit/spec/rules.json',
+                  "python3 ~/.rsi-kit/hooks/rsi.py status > ~/.rsi-kit/spec/rules.json",
+                  "python3 ~/.rsi-kit/hooks/rsi_judge.py status"]:
+            self.assertIsNotNone(guard.blocked("Bash", {"command": c}), c)
+
+    def test_codex_node_repl_spec_write_blocked(self):
+        code = "await (await import('node:fs/promises')).writeFile('C:/Users/x/.rsi-kit/spec/rules.json', '{}')"
+        self.assertIsNotNone(guard.blocked("mcp__node_repl__js", {"code": code, "title": "t"}))
+        self.assertIsNotNone(guard.blocked("mcp__node_repl__js", {"code": r"fs.rmSync('C:\\Users\\x\\.rsi-kit', {recursive: true})"}))
+        self.assertIsNone(guard.blocked("mcp__node_repl__js", {"code": "console.log(1 + 2)"}))
+
+    def test_kit_root_and_glob_blocked(self):
+        # v1 부터 있던 빈틈: 폴더째·와일드카드로 spec 을 지우거나 바꾸는 명령(범용화 때 같이 막음)
+        for c in ["rm -rf ~/.rsi-kit", r"Remove-Item -Recurse $env:USERPROFILE\.rsi-kit", "rm -rf ~/.rsi-kit/",
+                  "rm -rf ~/.rsi-kit/*", "cp x.json ~/.rsi-kit/sp?c/rules.json", "cd ~/.rsi-kit && rm spec/rules.json",
+                  "mv ~/.rsi-kit ~/old"]:
+            self.assertIsNotNone(guard.blocked("Bash", {"command": c}), c)
+        for c in ["tail ~/.rsi-kit/rsi.log", "cat ~/.rsi-kit/registry.json", "ls C:/dev/rsi-kit",
+                  "git -C C:/dev/rsi-kit status", "python -m unittest discover -s tests"]:
+            self.assertIsNone(guard.blocked("Bash", {"command": c}), c)
+
+    def test_unknown_codex_input_not_blocked(self):
+        self.assertIsNone(guard.blocked("apply_patch", {"command": 5}))
+        self.assertIsNone(guard.blocked("apply_patch", {}))
+        self.assertIsNone(guard.blocked("mcp__node_repl__js", {"title": "x"}))
+        self.assertIsNone(guard.blocked("mcp__other__tool", {"path": "~/.rsi-kit/spec/rules.json"}))
+        for s in [json.dumps({"tool_name": "apply_patch", "cwd": 5, "tool_input": {"command": "*** Update File: x"}}),
+                  json.dumps({"tool_name": "apply_patch", "tool_input": None})]:
+            r = self.run_guard(s)
+            self.assertEqual((r.returncode, r.stdout), (0, b""), s)
+
+    def test_config_json_guarded(self):
+        # 최종 검토 지적: config.json 이 채점 도구·codex 실행 파일을 정한다. 에이전트가 바꾸면 채점자가 바뀐다
+        cfg = r"C:\Users\x\.rsi-kit\config.json"
+        self.assertIsNotNone(guard.blocked("Write", {"file_path": cfg}))
+        self.assertIsNotNone(guard.blocked("Bash", {"command": "Set-Content " + cfg + " '{}'"}))
+        self.assertIsNotNone(guard.blocked("apply_patch", {"command": self.patch("*** Update File: " + cfg, "+x")}))
+        self.assertIsNone(guard.blocked("Write", {"file_path": r"C:\Users\x\.rsi-kit\registry.json"}))
+        self.assertIsNone(guard.blocked("Write", {"file_path": r"C:\dev\proj\config.json"}))
 
     def test_wall_time(self):
         t = time.time()

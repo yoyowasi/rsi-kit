@@ -182,5 +182,179 @@ class RegistryTest(unittest.TestCase):
         self.assertTrue((Path(os.environ["RSI_KIT_HOME"]) / "registry.json").exists())
 
 
+SOURCE = """---
+type: system
+tags: []
+created: 2026-11-27T11:20
+---
+# 배운 규칙 (dream)
+<!-- dream-last-id: 3 -->
+<!-- dream-last-pid: 3 -->
+
+## 전역
+- [L01] 보고에 바꾼 파일을 적는다.
+  - 이유: 시험
+  - 출처: 옮김 2026-11-27
+- [L03] 브랜치를 지우기 전에 백업한다.
+
+## 프로젝트 fe-cf
+<!-- key: C--cubecore-fe-cf -->
+- [P01] 파트별로 나눠 고친다.
+  - 출처: 옮김 2026-11-27
+  - file: feedback-fix-by-part.md
+- [P02] 프로파일러를 부탁한다.
+- [L09] 절과 맞지 않는 번호는 읽지 않는다
+
+## 프로젝트 C--dev-Study
+- [P03] key 주석이 없으면 프로젝트 이름을 key 로 쓴다.
+"""
+
+
+class SourceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.vault = root / "vault"
+        (self.vault / "99_System").mkdir(parents=True)
+        self.claude = root / "claude"
+        self.codex = root / "codex"
+        self.codex.mkdir()
+        p = mock.patch.dict(os.environ, {"RSI_KIT_HOME": str(root / "kit"), "RSI_CLAUDE_DIR": str(self.claude),
+                                         "RSI_CODEX_HOME": str(self.codex)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write_source(self, text, raw=False):
+        path = self.vault / "99_System" / "배운 규칙.md"
+        if raw:
+            path.write_bytes(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+
+    def test_source_global_and_project_ids(self):
+        self.write_source(SOURCE)
+        self.assertEqual(rsi_registry.read_source_rules(self.vault), {
+            "L01": "보고에 바꾼 파일을 적는다.",
+            "L03": "브랜치를 지우기 전에 백업한다.",
+            "C--cubecore-fe-cf/feedback-fix-by-part.md": "파트별로 나눠 고친다.",  # file: 이름 그대로(v1 id 와 같다)
+            "C--cubecore-fe-cf/dream-P02.md": "프로파일러를 부탁한다.",  # file: 이 없으면 세컨드 브레인 메모리 이름
+            "C--dev-Study/dream-P03.md": "key 주석이 없으면 프로젝트 이름을 key 로 쓴다.",
+        })
+        nums = {e["num"]: e["id"] for e in rsi_registry.read_source(self.vault)}
+        self.assertEqual(nums["P01"], "C--cubecore-fe-cf/feedback-fix-by-part.md")
+        self.assertNotIn("L09", nums)
+
+    def test_source_tab_and_frontmatter_tolerated(self):
+        text = SOURCE.replace("tags: []", "tags: []\nupdated: 2026-12-01\naliases: [규칙]") \
+            .replace("  - file: feedback-fix-by-part.md", "\t- file: feedback-fix-by-part.md") \
+            .replace("## 전역", "## 전역\n이건 사람이 적은 모르는 줄")
+        self.write_source(b"\xef\xbb\xbf" + text.replace("\n", "\r\n").encode("utf-8"), raw=True)  # BOM·CRLF
+        rules = rsi_registry.read_source_rules(self.vault)
+        self.assertEqual(rules["C--cubecore-fe-cf/feedback-fix-by-part.md"], "파트별로 나눠 고친다.")
+        self.assertEqual(rules["L01"], "보고에 바꾼 파일을 적는다.")
+        self.assertEqual(len(rules), 5)
+
+    def test_source_missing_returns_none(self):
+        self.assertIsNone(rsi_registry.read_source_rules(None))
+        self.assertIsNone(rsi_registry.read_source_rules(self.vault))  # 볼트는 있고 원본만 없음
+        self.write_source("")
+        self.assertEqual(rsi_registry.read_source_rules(self.vault), {})  # 빈 원본은 '규칙 0개'
+
+    def test_codex_copy_strips_project_prefix(self):
+        p_ids = {"P01": "C--cubecore-fe-cf/feedback-fix-by-part.md"}
+        text = ("- [L07] 블록 밖 줄은 읽지 않는다\n<!-- brain:start -->\n<!-- brain:rules:start -->\n"
+                "- [L01] 보고에 바꾼 파일을 적는다.\n\n## 프로젝트별 규칙\n"
+                "- [P01] (fe-cf에서만) 파트별로 나눠 고친다.\n- [P09] (모름에서만) 원본에 없는 번호\n"
+                "<!-- brain:rules:end -->\n<!-- brain:end -->\n")
+        self.assertEqual(rsi_registry.read_codex_copy(text, p_ids), {
+            "L01": "보고에 바꾼 파일을 적는다.", "C--cubecore-fe-cf/feedback-fix-by-part.md": "파트별로 나눠 고친다."})
+
+    def test_agent_copy_rules_codex_prefers_override(self):
+        block = "<!-- brain:start -->\n- [L01] %s\n<!-- brain:end -->\n"
+        (self.codex / "AGENTS.md").write_text(block % "기본 파일", encoding="utf-8")
+        self.assertEqual(rsi_registry.agent_copy_rules("codex", {}), {"L01": "기본 파일"})
+        (self.codex / "AGENTS.override.md").write_text("", encoding="utf-8")  # 빈 override 는 없는 것과 같다(세컨드 브레인과 같게)
+        self.assertEqual(rsi_registry.agent_copy_rules("codex", {}), {"L01": "기본 파일"})
+        (self.codex / "AGENTS.override.md").write_text(block % "override", encoding="utf-8")
+        self.assertEqual(rsi_registry.agent_copy_rules("codex", {}), {"L01": "override"})
+        self.assertEqual(rsi_registry.agent_copy_rules("claude", {}), {})  # Claude 폴더 없음
+        self.assertEqual(rsi_registry.agent_copy_rules("gemini", {}), {})
+
+    def test_since_by_agent_first_seen(self):
+        reg = {"rules": {}}
+        rules = {"L01": "문구"}
+        rsi_registry.update_registry(reg, rules, date(2026, 12, 1), {},
+                                     {"claude": {"L01": "문구"}, "codex": {}})
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-12-01"})
+        rsi_registry.update_registry(reg, rules, date(2026, 12, 2), {},
+                                     {"claude": {"L01": "문구"}, "codex": {"L01": "옛 문구"}})  # 사본 문구가 다르면 아직
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-12-01"})
+        rsi_registry.update_registry(reg, rules, date(2026, 12, 3), {},
+                                     {"claude": {}, "codex": {"L01": "문구"}})  # Claude 사본에서 잠깐 빠져도 그대로
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-12-01", "codex": "2026-12-03"})
+
+    def test_new_entry_claude_uses_adoption_date_codex_first_seen(self):
+        reg = {"rules": {}}
+        adoptions = {"L01": {"adopted": "2026-10-27", "origin": "", "match": "direct", "edits": []}}
+        rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 2), adoptions,
+                                     {"claude": {"L01": "문구"}, "codex": {"L01": "문구"}})
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-10-27", "codex": "2026-12-02"})
+        reg = {"rules": {}}  # Claude 사본에 아직 없으면 나중에 처음 보인 날
+        rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 2), adoptions, {"claude": {}})
+        rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 3), adoptions, {"claude": {"L01": "문구"}})
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-12-03"})
+
+    def test_text_change_resets_since_by_agent(self):
+        reg = {"rules": {}}
+        rsi_registry.update_registry(reg, {"L01": "옛"}, date(2026, 12, 1), {}, {"claude": {"L01": "옛"}})
+        rsi_registry.update_registry(reg, {"L01": "새"}, date(2026, 12, 4), {}, {"claude": {"L01": "옛"}})
+        e = reg["rules"]["L01"]
+        self.assertEqual((e["text_since"], e["since_by_agent"]), ("2026-12-04", {}))  # 사본이 아직 옛 문구
+        rsi_registry.update_registry(reg, {"L01": "새"}, date(2026, 12, 5), {}, {"claude": {"L01": "새"}})
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-12-05"})
+
+    def test_existing_registry_backfills_claude_since(self):
+        reg = {"rules": {"L01": {"id": "L01", "text": "문구", "adopted": "2026-10-27", "text_since": "2026-11-01",
+                                 "origin": "", "removed": None, "match": "direct"}}}
+        changed = rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 2), {},
+                                               {"claude": {"L01": "문구"}, "codex": {"L01": "문구"}})
+        self.assertEqual(changed, [])
+        self.assertEqual(reg["rules"]["L01"]["since_by_agent"], {"claude": "2026-11-01", "codex": "2026-12-02"})
+        reg2 = {"rules": {"L01": dict(reg["rules"]["L01"])}}
+        del reg2["rules"]["L01"]["since_by_agent"]
+        rsi_registry.update_registry(reg2, {"L01": "문구"}, date(2026, 12, 2), {})  # 사본을 안 주면 손대지 않는다
+        self.assertNotIn("since_by_agent", reg2["rules"]["L01"])
+
+    def test_hand_edited_source_still_parses(self):
+        # 최종 검토 지적: 닫는 --- 를 지움, 제목 뒤 공백 → 규칙이 통째로 빠지지 않는다
+        broken = SOURCE.replace("created: 2026-11-27T11:20\n---\n", "created: 2026-11-27T11:20\n") \
+            .replace("## 전역\n", "## 전역  \n").replace("## 프로젝트 fe-cf\n", "## 프로젝트 fe-cf \n")
+        self.write_source(broken)
+        rules = rsi_registry.read_source_rules(self.vault)
+        self.assertEqual(len(rules), 5)
+        self.assertIn("L01", rules)
+        self.assertIn("C--cubecore-fe-cf/feedback-fix-by-part.md", rules)
+
+    def test_briefly_removed_rule_keeps_dates(self):
+        reg = {"rules": {}}
+        rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 11, 1), {}, {"claude": {"L01": "문구"},
+                                                                               "codex": {"L01": "문구"}})
+        before = dict(reg["rules"]["L01"])
+        rsi_registry.update_registry(reg, {}, date(2026, 12, 3), {}, {"claude": {}, "codex": {}})  # 반쯤 쓴 원본
+        self.assertEqual(reg["rules"]["L01"]["removed"], "2026-12-03")
+        changed = rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 4), {},
+                                               {"claude": {"L01": "문구"}, "codex": {"L01": "문구"}})
+        self.assertEqual(changed, ["L01"])
+        after = reg["rules"]["L01"]
+        self.assertIsNone(after["removed"])
+        self.assertEqual((after["text_since"], after["adopted"], after["since_by_agent"]),
+                         (before["text_since"], before["adopted"], before["since_by_agent"]))  # 판정 기간이 이어진다
+        # 오래 빠졌다 돌아오거나(RESTORE_DAYS 넘음) 문구가 다르면 새 규칙으로 센다
+        rsi_registry.update_registry(reg, {}, date(2026, 12, 5), {})
+        rsi_registry.update_registry(reg, {"L01": "문구"}, date(2026, 12, 20), {}, {"claude": {"L01": "문구"}})
+        self.assertEqual(reg["rules"]["L01"]["text_since"], "2026-12-20")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,3 +1,5 @@
+> 범용화(Claude·Codex·Windows·macOS·Linux)로 바뀐 곳은 [universal-design.md](universal-design.md)에 있습니다. 이 문서는 v1 설계이고, 그 문서에 적지 않은 것은 v1 그대로입니다.
+
 # RSI 킷 v1 설계: 채택한 규칙이 먹히는지 판정하기
 
 작성 2026-11-23 · 상태: 초안(사용자 승인 대기) · 검토자(builder check) 1회 반영 · 저장소를 만들면 `docs/`로 옮긴다.

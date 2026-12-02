@@ -237,7 +237,7 @@ class InboxTest(unittest.TestCase):
         st = rsi_inbox.load_state()
         self.assertEqual(st["proposals"], {})
         self.assertEqual(st["unregistered_notified"], [])
-        log = (Path(self.tmp.name) / "claude" / "hooks" / "rsi.log").read_text(encoding="utf-8")
+        log = (Path(self.tmp.name) / "kit" / "rsi.log").read_text(encoding="utf-8")
         self.assertEqual(len([l for l in log.splitlines() if "볼트 폴더" in l]), 1)
 
     def test_write_inbox_does_not_create_vault(self):
@@ -283,6 +283,30 @@ class InboxTest(unittest.TestCase):
         props = rsi_registry.adoption_records(self.vault)[0]["proposals"]
         self.assertEqual(list(props), [1])
         self.assertNotIn("L99", props[1]["target"])
+
+    def test_inbox_table_agent_columns(self):
+        two = dict(rec(corr=2, opp=12), by_agent={"claude": {"correction_sessions": 1, "opportunity_sessions": 9},
+                                                  "codex": {"correction_sessions": 1, "opportunity_sessions": 3}})
+        lines = self.render(verdicts({"L06": two}), []).split("\n")
+        self.assertIn("| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | Claude 교정/기회 | Codex 교정/기회 | 문구 적용일 "
+                      "| 지난 제안·결정 |", lines)
+        self.assertTrue(any(l.startswith("| L06 | 재발 | 2 | 12 |") and "| 1/9 | 1/3 |" in l for l in lines), lines)
+        self.assertTrue(any("판정은 두 에이전트를 합쳐 하나다" in l for l in lines))
+        # 에이전트가 하나뿐이면(이 PC 처럼 Claude 만) 합친 수와 같으므로 에이전트 열을 두지 않는다
+        one = dict(rec(), by_agent={"claude": {"correction_sessions": 3, "opportunity_sessions": 5}})
+        lines = self.render(verdicts({"L06": one}), []).split("\n")
+        self.assertIn("| 규칙 | 판정 | 교정 세션 | 기회 세션 | 교정률 | 문구 적용일 | 지난 제안·결정 |", lines)
+        self.assertFalse(any("두 에이전트" in l for l in lines))
+
+    def test_pretooluse_candidate_mentions_both_agents(self):
+        both = {"claude": {"correction_sessions": 2, "opportunity_sessions": 4},
+                "codex": {"correction_sessions": 1, "opportunity_sessions": 2}}
+        v = verdicts({"L06": dict(rec(recommend="hook:pretooluse"), by_agent=both)})
+        removes, hooks = self.pick(v)
+        self.assertIn("Claude·Codex 둘 다에 걸어야 함", self.render(v, removes, hooks))
+        v = verdicts({"L06": dict(rec(recommend="hook:pretooluse"), by_agent={"claude": both["claude"]})})
+        removes, hooks = self.pick(v)
+        self.assertNotIn("둘 다에", self.render(v, removes, hooks))
 
 
 if __name__ == "__main__":

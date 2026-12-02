@@ -147,6 +147,33 @@ class VerdictTest(unittest.TestCase):
         self.assertIsNone(rsi_judge.recommend(r(enforced_by="rsi-l06"), recur))
         self.assertIsNone(rsi_judge.recommend(r(), {"verdict": "관찰"}))
 
+    def test_window_per_agent_single_verdict_with_counts(self):
+        # Claude 사본은 11-01, Codex 사본은 11-20 부터 문구가 있었다. 각자 다음 날부터 센다
+        reg = {"text_since": "2026-11-01", "since_by_agent": {"claude": "2026-11-01", "codex": "2026-11-20"}}
+        exs = [dict(ex("c1", "cs1", day="2026-11-05"), agent="claude"),
+               dict(ex("x0", "xs0", day="2026-11-10"), agent="codex"),   # Codex 사본에 문구가 들어가기 전
+               dict(ex("x1", "xs1", day="2026-11-25"), agent="codex"),
+               dict(ex("x2", "xs2", day="2026-11-26"), agent="codex")]
+        js = [j("c1", corr="yes"), j("x0", corr="yes"), j("x1", corr="yes"), j("x2", opp="yes")]
+        v = rsi_judge.rule_verdict("R1", llm_rule(), reg, js, exs, TH, agents=["claude", "codex"])
+        self.assertEqual((v["verdict"], v["correction_sessions"], v["opportunity_sessions"]), ("재발", 2, 3))
+        self.assertEqual(v["by_agent"], {"claude": {"correction_sessions": 1, "opportunity_sessions": 1},
+                                         "codex": {"correction_sessions": 1, "opportunity_sessions": 2}})
+
+    def test_excerpt_before_agent_since_ignored(self):
+        # Codex 사본에 아직 규칙이 없으면(since_by_agent 에 codex 없음) Codex 발췌는 세지 않는다
+        reg = {"text_since": "2026-11-01", "since_by_agent": {"claude": "2026-11-01"}}
+        exs = [dict(ex("x1", "xs1", day="2026-11-25"), agent="codex")]
+        v = rsi_judge.rule_verdict("R1", llm_rule(), reg, [j("x1", corr="yes")], exs, TH, agents=["claude", "codex"])
+        self.assertEqual(v["correction_sessions"], 0)
+        self.assertEqual(v["by_agent"]["codex"], {"correction_sessions": 0, "opportunity_sessions": 0})
+        # since_by_agent 가 없는 v1 항목: Claude 만 text_since 다음 날부터(v1 과 같다), agent 없는 옛 발췌도 Claude
+        v1 = {"text_since": "2026-11-10"}
+        exs = [ex("old", "s1", day="2026-11-12"), dict(ex("x", "xs", day="2026-11-25"), agent="codex")]
+        v = rsi_judge.rule_verdict("R1", llm_rule(), v1, [j("old", corr="yes"), j("x", corr="yes")], exs, TH)
+        self.assertEqual((v["correction_sessions"], v["by_agent"]), (1, {"claude": {"correction_sessions": 1,
+                                                                                    "opportunity_sessions": 1}}))
+
 
 class PendingTest(unittest.TestCase):
     def setUp(self):
@@ -171,8 +198,29 @@ class PendingTest(unittest.TestCase):
         return sorted(r["excerpt"] for r in self.cache() if r["rule"] == kind)
 
     def log_text(self):
-        p = Path(self.tmp.name) / "hooks" / "rsi.log"
+        p = Path(self.tmp.name) / "rsi.log"
         return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def test_pending_per_agent(self):
+        reg = self.registry["rules"]["R1"]
+        exs = [dict(ex("c", "s1", day="2026-11-12"), agent="claude"),
+               dict(ex("x15", "s2", day="2026-11-15"), agent="codex"),
+               dict(ex("x25", "s3", day="2026-11-25"), agent="codex")]
+        reg["since_by_agent"] = {"claude": "2026-11-10"}  # Codex 사본에는 아직 없음: Codex 발췌는 보내지 않는다
+        self.assertEqual([e["id"] for e in rsi_judge._pending(self.spec, self.registry, exs)], ["c"])
+        reg["since_by_agent"] = {"claude": "2026-11-10", "codex": "2026-11-20"}
+        self.assertEqual([e["id"] for e in rsi_judge._pending(self.spec, self.registry, exs)], ["c", "x25"])
+
+    def test_judge_uses_spec_backend_and_model(self):
+        seen = []
+
+        def ask(system, prompt, **kw):
+            seen.append(kw)
+            return self.ask(system, prompt)
+        spec = dict(self.spec, judge_backend="codex", judge_model="gpt-x")
+        with mock.patch("rsi_judge.ask_model", side_effect=ask):
+            rsi_judge.judge_pending(spec, self.registry, [ex("e1", "s1", day="2026-11-12")])
+        self.assertEqual(seen, [{"model": "gpt-x", "backend": "codex"}])
 
     def test_prompt_has_no_args(self):
         e = ex("e1", "s1", tools=[{"name": "Bash", "arg": "gh pr merge 3"}])

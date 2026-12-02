@@ -84,13 +84,80 @@ class ModelTest(unittest.TestCase):
     def test_missing_exe(self):
         os.environ["RSI_CLAUDE_EXE"] = ""
         os.environ["PATH"] = self.tmp.name
+        os.environ["HOME"] = os.environ["USERPROFILE"] = self.tmp.name  # 실제 ~/.local/bin/claude 를 찾지 않게
         with self.assertRaises(rsi_model.TransientError):
             rsi_model.ask_model("sys", "p")
+
+    def test_claude_found_in_local_bin(self):
+        # 설치 질문처럼 PATH 에 없으면 ~/.local/bin 을 본다(설치는 통과했는데 판정 때 못 찾는 일이 없게)
+        os.environ["RSI_CLAUDE_EXE"] = ""
+        os.environ["PATH"] = self.tmp.name
+        os.environ["HOME"] = os.environ["USERPROFILE"] = self.tmp.name
+        local = Path(self.tmp.name) / ".local" / "bin" / "claude"
+        local.parent.mkdir(parents=True)
+        local.write_text("x", encoding="utf-8")
+        self.assertEqual(rsi_model._find_claude(), str(local))
 
     def test_extract_json_noise(self):
         self.assertEqual(rsi_model.extract_json('설명 {"a": {"b": 1}} 끝'), {"a": {"b": 1}})
         with self.assertRaises(ValueError):
             rsi_model.extract_json("없음")
+
+
+class CodexModelTest(unittest.TestCase):
+    """채점 도구 codex: 가짜 codex(fixtures/fake_codex.py)로 인자·stdin·오류 구분만 본다(실제 모델 호출 없음)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = str(Path(self.tmp.name) / "argv.json")
+        self._saved = dict(os.environ)
+        self.addCleanup(self._restore)
+        os.environ["RSI_CODEX_EXE"] = json.dumps([sys.executable, str(FIX / "fake_codex.py")])
+        os.environ["FAKE_ARGV_OUT"] = self.out
+        os.environ["RSI_KIT_HOME"] = self.tmp.name
+        os.environ.pop("FAKE_CODEX_MODE", None)
+
+    def _restore(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+
+    def test_ask_model_codex_argv_and_stdin(self):
+        answer = rsi_model.ask_model("채점 지시", "발췌 본문", model="gpt-x", backend="codex")
+        self.assertEqual(rsi_model.extract_json(answer), {"items": []})
+        with open(self.out, encoding="utf-8") as f:
+            data = json.load(f)
+        argv = data["argv"]
+        self.assertEqual(argv[:3], ["exec", "-m", "gpt-x"])
+        for flag in ("--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+        self.assertEqual(data["stdin"], "채점 지시\n\n발췌 본문")  # 지시·본문은 인자가 아니라 stdin 으로만
+        self.assertNotIn("발췌 본문", " ".join(argv))
+        self.assertEqual(Path(data["cwd"]).resolve(), Path(argv[argv.index("-C") + 1]).resolve())
+        self.assertEqual(data["env"], {"RSI_KIT": "1", "BRAIN_JOURNAL": "1"})
+        self.assertFalse(Path(argv[argv.index("-o") + 1]).parent.exists())  # 임시 폴더는 지운다
+
+    def test_codex_auth_error(self):
+        os.environ["FAKE_CODEX_MODE"] = "auth"
+        with self.assertRaises(rsi_model.AuthError):
+            rsi_model.ask_model("s", "p", model="gpt-x", backend="codex")
+
+    def test_codex_fail_and_empty_are_transient(self):
+        for mode in ("fail", "empty"):
+            os.environ["FAKE_CODEX_MODE"] = mode
+            with self.assertRaises(rsi_model.TransientError) as cm:
+                rsi_model.ask_model("s", "p", model="gpt-x", backend="codex")
+            self.assertNotIsInstance(cm.exception, rsi_model.AuthError)
+
+    def test_codex_without_model_or_exe(self):
+        with self.assertRaises(rsi_model.TransientError):
+            rsi_model.ask_model("s", "p", model=None, backend="codex")
+        os.environ["RSI_CODEX_EXE"] = ""
+        os.environ["PATH"] = self.tmp.name
+        os.environ["LOCALAPPDATA"] = self.tmp.name
+        with self.assertRaises(rsi_model.TransientError):
+            rsi_model.ask_model("s", "p", model="gpt-x", backend="codex")
 
 
 if __name__ == "__main__":
