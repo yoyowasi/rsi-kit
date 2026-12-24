@@ -118,8 +118,21 @@ class RegistryTest(unittest.TestCase):
         (v / "99_System" / "x dream.md").write_text(body, encoding="utf-8")
         (v / "20_Projects/sub" / "y dream.md").write_text(body, encoding="utf-8")
         (v / "90_Archive" / "bad dream.md").write_bytes(b"---\ntype: dream\n---\n\xff\xfe\x80 broken\n")
+        # 지난달 파일을 년/월 폴더로 묶은 볼트. 링크 너머(볼트 밖)는 읽지 않는다
+        (v / "90_Archive" / "2026" / "11").mkdir(parents=True)
+        (v / "90_Archive" / "2026" / "11" / "c dream.md").write_text(body, encoding="utf-8")
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "z dream.md").write_text(body, encoding="utf-8")
+        link = v / "90_Archive" / "linked"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+            self.addCleanup(os.rmdir, link)
+        else:
+            link.symlink_to(outside, target_is_directory=True)
         recs = rsi_registry.adoption_records(v)
-        self.assertEqual(sorted(r["file"] for r in recs), ["a dream.md", "b dream.md", "bad dream.md"])
+        self.assertEqual(sorted(r["file"] for r in recs), ["a dream.md", "b dream.md", "bad dream.md", "c dream.md"])
         by = {r["file"]: r for r in recs}
         self.assertEqual(by["b dream.md"]["results"], [])
         self.assertEqual(by["a dream.md"]["proposals"][1]["action"], "빼기")

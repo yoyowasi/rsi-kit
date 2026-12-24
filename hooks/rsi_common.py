@@ -56,13 +56,30 @@ def config() -> dict:
             "codex_exe": exe.strip() if isinstance(exe, str) and exe.strip() else None}
 
 
+# 출처: second-brain-kit hooks/brain_common.py 의 _which (그대로 복사)
+def which(name: str) -> Optional[str]:
+    """shutil.which 에서 드라이브까지 적힌 절대 경로만 받는다. Windows 는 현재 폴더와 상대 PATH 항목도 봐서, 명령을 친 저장소에 든
+    claude.cmd 같은 파일이 실행될 수 있다."""
+    def full(path):
+        return os.path.isabs(path) and bool(os.path.splitdrive(path)[0])
+    found = shutil.which(name)
+    if os.name != "nt" or not found or full(found):
+        return found
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep):
+            path = os.path.join(folder.strip('"'), name + ext)
+            if full(path) and os.path.isfile(path):
+                return path
+    return None
+
+
 # 출처: second-brain-kit hooks/brain_common.py 의 codex_exe (설정을 이 킷 config 로 바꿈)
 def codex_exe() -> Optional[str]:
     """codex 실행 파일: 설정 > PATH > Windows 앱 설치 폴더의 가장 최근 버전. 없으면 None."""
     configured = config()["codex_exe"]
     if configured and Path(configured).expanduser().is_file():
         return str(Path(configured).expanduser())
-    found = shutil.which("codex")
+    found = which("codex")
     if found:
         return found
     local = os.environ.get("LOCALAPPDATA")
@@ -160,11 +177,44 @@ def append_jsonl(path: Path, rows: List[dict]) -> None:
         f.write(data)
 
 
-# ---------------------------------------------------------------- 비밀정보 거르기
-# 출처: C:\dev\second-brain-kit\hooks\brain_common.py 의 SECRET (그대로 복사)
+# 출처: second-brain-kit hooks/brain_common.py 의 find_files (그대로 복사)
+def find_files(folder: Path, pattern: str) -> List[Path]:
+    """folder 와 하위 폴더에서 이름이 pattern 인 파일(이름순). 링크를 거쳐 닿는 것은 뺀다: 볼트 밖 파일을 읽거나 고치지 않게."""
+    def key(path):
+        return os.path.normcase(os.path.realpath(path))
+    root, out = os.path.realpath(folder), []
+    try:
+        for p in folder.rglob(pattern):
+            if key(p) == os.path.normcase(os.path.join(root, os.path.relpath(p, folder))):
+                out.append(p)
+    except OSError:
+        pass
+    return sorted(out, key=lambda p: p.name)
 
+
+# ---------------------------------------------------------------- 비밀정보 거르기
+# 출처: second-brain-kit hooks/brain_common.py 의 _SECRET_VALUE, SECRET_EXTRA, SECRET (그대로 복사. 그쪽을 고치면 여기도 고친다)
+
+# 설명 글("비밀번호를 바꿨다", "암호를 SHA256 으로")은 남기도록, 값은 영문+숫자·기호가 섞인 6자 이상이나 숫자 4자리 이상만 본다.
+_SECRET_VALUE = (r"[\"'`]?(?:(?![$%<{\[(])"
+                 r"(?!(?:hmac[-_]?)?(?:sha|aes|rsa|md|pbkdf|argon|utf|base)[-_]?\d+(?:id|[-_](?:gcm|cbc|ctr|ecb|\d+))*(?![0-9a-z!@#$%^&*_\-]))"
+                 r"(?=[!-~]*[a-z])(?=[!-~]*[\d!@#$%^&*])[!-~]{6,}"
+                 r"|\d{4,}(?![!-~]|\s*(?:자|년|월|일|개|건|번|회|차|분|초|명)))")
+SECRET_EXTRA = (
+    r"(?:비밀번호|비번|패스워드|암호)\s*(?:은|는|이|가|을|를)?\s*[:=]?\s*" + _SECRET_VALUE
+    + r"|(?<![0-9a-z_])(?:password|passwd|passphrase|pwd|pw)[\"']?\s*(?:[:=]|\b(?:is|was)\b)\s*" + _SECRET_VALUE
+    + r"|(?:app[_-]?key|app[_-]?secret|access[_-]?key|(?:access|refresh)[_-]?token|client[_-]?secret)[\"']?\s*[:=]\s*"
+    + _SECRET_VALUE
+    + r"|(?<![0-9a-z_/])sa\s*/\s*" + _SECRET_VALUE  # SQL Server 'sa / 비밀번호'
+    + r"|\bbearer\s+(?=[0-9a-z._\-]*\d)[0-9a-z._\-]{16,}"
+    r"|\b[a-z][a-z0-9+.\-]*://:[^\s@/]+@"  # 사용자 이름 없는 접속 주소(redis://:비밀번호@서버)
+    r"|(?<![0-9a-z_])github_pat_[0-9a-z_]{20,}|(?-i:(?<![0-9A-Za-z_\-])AIza[0-9A-Za-z_\-]{30,})"
+    r"|(?<!\d)\d{8,10}:[0-9a-z_\-]{30,}"  # Telegram 봇
+)
 SECRET = re.compile(
+    # 값 안에 , ; 따옴표가 있어도 끝까지 지운다. 바로 뒤가 = 나 : 면 다음 항목(…;Database=x)이라 남긴다
     r"(?i)(password|passwd|pwd|비밀번호|비번|api[_-]?key|secret|token|토큰)[\"']?\s*[:=]\s*[\"']?[^\s\"',;]{4,}"
+    r"(?:[,;'\"][^\s\"',;=:]{2,}(?=[\s\"',;]|$))*"
     r"|(?-i:\b[A-Z0-9_]*(?:PASS|PASSWORD|PWD|SECRET|TOKEN|API_?KEY)[A-Z0-9_]*\s*=\s*\S+)"
     r"|(?:비밀번호|비번|패스워드)\s*(?:은|는|이|가|:)?\s*\S{4,}"
     r"|(?-i:\s-P\s+\S+)"  # sqlcmd/mysql 의 -P <비밀번호>
@@ -181,6 +231,7 @@ SECRET = re.compile(
     r"|jdbc:[^\s'\"]+|bearer\s+[0-9A-Za-z._\-]{10,}|\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:[^\s@/]+@"
     r"|\b\d{4}[- ]?\d{4,6}[- ]?\d{4,5}(?:[- ]?\d{4})?\b"  # 카드번호(15·16자리)
     r"|\b\d{6}-?[1-4]\d{6}\b|\b\d{3}-\d{2}-\d{5}\b|\b01[016789]-?\d{3,4}-?\d{4}\b"
+    r"|" + SECRET_EXTRA
 )
 
 

@@ -123,6 +123,45 @@ class TranscriptTest(unittest.TestCase):
         for bad in ("메타 줄", "task-notification", "rm -rf"):
             self.assertNotIn(bad, joined)
 
+    def test_midturn_words_are_human_words(self):
+        # 작업 중에 끼어들어 친 말은 user 줄이 아니라 attachment(queued_command)로만 남는다. 교정이 많이 나오는 자리다.
+        def queued(prompt, kind="human", mode="prompt", meta=False, **extra):
+            a = {"type": "queued_command", "prompt": prompt, "commandMode": mode, "isMeta": meta}
+            a.update({"origin": {"kind": kind}} if kind else {})
+            return dict({"type": "attachment", "attachment": a, "timestamp": "2026-12-01T00:02:00Z", "cwd": "C:\\dev\\Study"}, **extra)
+        edit = {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.md"}}
+        path = self.put_session("C--dev-Study", "mid", jl(
+            user("2026-12-01T00:00:00Z", "표를 만들어줘"),
+            asst("2026-12-01T00:01:00Z", [{"type": "text", "text": "표로 만들고 있습니다."}, edit]),
+            queued("끝났다", "task-notification", "task-notification"), queued("다른 세션 말", "peer"),
+            queued("<ci-monitor-event>자동</ci-monitor-event>", None), queued("하위 에이전트", isSidechain=True),
+            queued("ls -al", mode="bash"), queued("앱이 붙인 글", meta=True),
+            queued([{"type": "text", "text": "아니 표 말고 목록으로"}]),
+            asst("2026-12-01T00:03:00Z", [{"type": "text", "text": "바꿨습니다."}])))
+        ex, _ = rsi_transcript.parse_transcript(path)
+        self.assertEqual([e["u"] for e in ex], ["표를 만들어줘", "아니 표 말고 목록으로"])
+        self.assertEqual(ex[1]["a_tail"], "표로 만들고 있습니다.")
+        self.assertEqual(ex[1]["tools"], [{"name": "Edit", "arg": "a.md"}])
+        self.assertEqual(ex[1]["id"], "2026-12-01T00:02:00Z:" + sha1("아니 표 말고 목록으로"))
+
+    def test_secrets_cut_in_the_middle_are_masked(self):
+        # 끝 300자(말은 앞 1500자, 명령은 앞 200자) 경계가 값 가운데에 걸려도 조각이 남지 않는다
+        key = "sk-ant-oat01-" + "Zq9x" * 24
+        jwt = "eyJ" + "hbGc" * 12 + "." + "eyJz" * 20 + "." + "Zq9x" * 12
+        run = {"type": "tool_use", "name": "Bash", "input": {"command": "x" * 150 + " " + jwt}}
+        path = self.put_session("C--dev-Study", "cut", jl(
+            user("2026-12-01T00:00:00Z", "가" * 1400 + " " + jwt),
+            asst("2026-12-01T00:01:00Z", [{"type": "text", "text": "키는 " + key + " " + "나" * 250}, run]),
+            user("2026-12-01T00:02:00Z", "확인"),
+            asst("2026-12-01T00:03:00Z", [{"type": "text", "text": "비밀번호는 Abcd1234!xyz " + "다" * 290}]),
+            user("2026-12-01T00:04:00Z", "끝")))
+        ex, _ = rsi_transcript.parse_transcript(path)
+        stored = json.dumps(ex, ensure_ascii=False)
+        for piece in ("Zq9x", "eyJz", "hbGc", "1234!xyz", "!xyz"):
+            self.assertNotIn(piece, stored)
+        self.assertEqual([len(e["u"]) <= 1500 and len(e["a_tail"]) <= 300 for e in ex], [True] * 3)
+        self.assertTrue(ex[1]["a_tail"].endswith("나" * 250))
+
     def test_broken_lines_skipped(self):
         text = jl(
             "{깨진",

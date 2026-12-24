@@ -268,6 +268,60 @@ class CliTests(CliBase):
         self.run_cmd("judge")
         self.assertEqual(len(self.inbox_files()), 1)
 
+    def test_newer_excerpt_rule_rereads_old_transcripts_once(self):
+        # 끼어든 말을 못 읽던 버전으로 모은 상태에서 올리면, 그 뒤 바뀌지 않은 기록도 한 번은 처음부터 다시 읽는다
+        def row(second, **obj):
+            return dict({"timestamp": "2026-11-20T01:00:%02d.000Z" % second, "cwd": "C:\\dev\\Study"}, **obj)
+
+        def edit(second, name):
+            return row(second, type="assistant", message={"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": name}}]})
+
+        def ids():
+            return [json.loads(line)["id"] for f in sorted((self.kit / "excerpts").glob("*.jsonl"))
+                    for line in f.read_text(encoding="utf-8").split("\n") if line.strip()]
+        self.run_cmd("collect")
+        first = ids()
+        path = self.claude / "projects" / "C--dev-Study" / "aaaaaaaa.jsonl"
+        said = {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"}, "prompt": "아니 아직 병합하지 마"}
+        with open(path, "a", encoding="utf-8") as f:
+            for obj in (edit(10, "a.md"), row(20, type="attachment", attachment=said), edit(30, "b.md")):
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        os.utime(path, (1, 1))  # 마지막 수집보다 오래된 기록
+        self.run_cmd("collect")
+        self.assertEqual(ids(), first)
+        state = self.state()
+        rule = state["excerpt_rule"]
+        for old in (None, rule - 1):  # 올리기 전 상태에는 이 키가 없다. 다음에 판을 또 올리면 옛 값이 적혀 있다
+            for f in (self.kit / "excerpts").glob("*.jsonl"):
+                f.unlink()
+            state.pop("excerpt_rule", None)
+            state.update({} if old is None else {"excerpt_rule": old})
+            (self.kit / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            self.run_cmd("collect")
+            added = [i for i in ids() if i not in first]
+            self.assertEqual([i[:20] for i in added], ["2026-11-20T01:00:20Z", "2026-11-20T01:00:30Z"])
+            self.assertIn(":end:", added[1])  # 끼어든 말 뒤에 남은 도구 묶음
+            self.assertEqual((sorted(ids()), self.state()["excerpt_rule"]), (sorted(first + added), rule))
+        before = ids()
+        self.run_cmd("collect")
+        self.assertEqual(ids(), before)
+
+    def test_secrets_typed_mid_turn_are_not_stored(self):
+        secrets = ("Abcd1234!", "github_pat_" + "a1B2" * 8, "AIza" + "Sy12" * 9, "Redis#Pass99", "Sql@2026pw")
+        words = ("아니 그 계정 말고 pw: %s 로 접속해", "토큰은 %s 야", "키는 %s 로 바꿔", "redis://:%s@cache 로 붙어", "sa / %s 로 해")
+        path = self.claude / "projects" / "C--dev-Study" / "aaaaaaaa.jsonl"
+        with open(path, "a", encoding="utf-8") as f:
+            for i, (word, secret) in enumerate(zip(words, secrets)):
+                f.write(json.dumps({"type": "attachment", "timestamp": "2026-11-20T02:00:%02d.000Z" % i, "cwd": "C:\\dev\\Study",
+                                    "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                                                   "prompt": word % secret}}, ensure_ascii=False) + "\n")
+        self.run_cmd("collect")
+        stored = "".join(f.read_text(encoding="utf-8") for f in (self.kit / "excerpts").glob("*.jsonl"))
+        self.assertEqual(stored.count("[비밀정보 제거됨]"), 5, stored[-1500:])
+        for secret in secrets:
+            self.assertNotIn(secret, stored)
+
     def test_status_shows_auth(self):
         self.put_spec()
         self.run_cmd("collect")

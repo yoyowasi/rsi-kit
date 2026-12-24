@@ -137,8 +137,9 @@ class InboxTest(unittest.TestCase):
         (self.vault / "00_Inbox" / name).write_text(
             "---\ntype: dream\n---\n## 1. 빼기 · 전역 · 대상 [L06]\n\n## 처리 결과 (2026-12-01)\n- 반영: 없음 · 거절: 1\n",
             encoding="utf-8")
-        (self.vault / "90_Archive").mkdir()
-        (self.vault / "90_Archive" / "old dream.md").write_text(
+        moved = self.vault / "90_Archive" / "2026" / "11"  # 지난달 파일을 묶어 둔 볼트
+        moved.mkdir(parents=True)
+        (moved / "old dream.md").write_text(
             "## 처리 결과 (2026-12-01)\n반영: 1 · 거절: 없음\n", encoding="utf-8")
         state = {"proposals": {
             "remove:L06@a": {"kind": "remove", "file": name, "number": 1, "date": "2026-11-30", "decision": None},
@@ -257,6 +258,14 @@ class InboxTest(unittest.TestCase):
         text = self.render(v, removes)
         self.assertIn('- 근거: "%s" / "%s"' % ("가" * 60, "나" * 60) + " (보정 전)", text)
         self.assertNotIn("가" * 61, text)
+
+    def test_quotes_are_masked_again_before_the_vault(self):
+        # 가림 규칙을 늘리기 전에 저장한 판정 캐시의 인용. 볼트는 동기화되고 백업된다
+        v = verdicts({"L06": rec(quotes=["그 계정 pw: Abcd1234! 로 해"])})
+        removes, _ = self.pick(v)
+        text = self.render(v, removes)
+        self.assertNotIn("Abcd1234", text)
+        self.assertIn("그 계정 [비밀정보 제거됨] 로 해", text)
 
     def test_reason_from_spec(self):
         v = verdicts({"L06": rec(), "L18": rec(corr=2)})

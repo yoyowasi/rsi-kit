@@ -64,10 +64,17 @@ def _update_registry() -> Tuple[dict, Optional[dict]]:
     return registry, rules
 
 
+# 발췌를 만드는 규칙의 판. 올리면 다음 수집이 남아 있는 기록을 처음부터 한 번 다시 읽는다(겹침은 id 로 뺀다).
+# 규칙이 바뀌기 전 말이 빠진 채 남으면 '적용 전'보다 '적용 뒤' 교정률만 높아 보인다. 2: 작업 중에 끼어든 말도 센다
+EXCERPT_RULE = 2
+
+
 def _collect(state: dict, since: float) -> Tuple[int, dict]:
+    if state.get("excerpt_rule") != EXCERPT_RULE:
+        since = 0
     started = time.time()
     written = store_excerpts(collect(since))
-    state["collected_until"] = started
+    state["collected_until"], state["excerpt_rule"] = started, EXCERPT_RULE
     registry, _ = _update_registry()
     state["last_collect"] = today().isoformat()
     return written, registry

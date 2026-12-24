@@ -27,6 +27,10 @@ import sys
 from typing import Callable, List, Mapping, Optional, Tuple
 
 KIT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(KIT / "hooks"))
+
+from rsi_common import which  # noqa: E402  (hook 과 같은 곳에서 찾게)
+
 AGENT_NAMES = ("claude", "codex")
 AGENT_LABEL = {"claude": "Claude Code", "codex": "Codex"}
 AGENT_CHOICES = {"1": ["claude"], "2": ["codex"], "3": ["claude", "codex"]}  # 첫 질문의 번호
@@ -338,7 +342,7 @@ def _sb_home(home: Path, env: Mapping[str, str]) -> Path:
 
 def _find_claude(home: Path) -> Optional[str]:
     """채점 hook 이 부르는 claude CLI: PATH, 없으면 ~/.local/bin(Claude Code 기본 설치 위치)."""
-    found = shutil.which("claude")
+    found = which("claude")
     if found:
         return found
     for name in ("claude", "claude.exe"):
@@ -355,7 +359,7 @@ def _find_codex(previous: dict, env: Mapping[str, str]) -> Tuple[Optional[str], 
     configured = previous.get("codex_exe")
     if isinstance(configured, str) and configured.strip() and Path(configured.strip()).expanduser().is_file():
         return str(Path(configured.strip()).expanduser()), False
-    found = shutil.which("codex")
+    found = which("codex")
     if found:
         return found, False
     local = env.get("LOCALAPPDATA")

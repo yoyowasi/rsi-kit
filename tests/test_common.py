@@ -85,10 +85,11 @@ class CommonTest(unittest.TestCase):
         exe = self.kit / "my-codex.exe"
         exe.write_text("x", encoding="utf-8")
         (self.kit / "config.json").write_text(json.dumps({"codex_exe": str(exe)}), encoding="utf-8")
-        with mock.patch.object(rsi_common.shutil, "which", return_value="/usr/bin/codex"):
+        on_path = os.path.abspath("/usr/bin/codex")
+        with mock.patch.object(rsi_common.shutil, "which", return_value=on_path):
             self.assertEqual(rsi_common.codex_exe(), str(exe))
             exe.unlink()  # 설정한 파일이 없으면 PATH
-            self.assertEqual(rsi_common.codex_exe(), "/usr/bin/codex")
+            self.assertEqual(rsi_common.codex_exe(), on_path)
         app = self.kit / "local"
         with mock.patch.object(rsi_common.shutil, "which", return_value=None), \
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(app)}):
@@ -161,6 +162,14 @@ class CommonTest(unittest.TestCase):
     def test_scrub_masks(self):
         self.assertIn("[비밀정보 제거됨]", rsi_common.scrub("password=hunter22"))
         self.assertEqual(rsi_common.scrub("feedback-ask-profiler"), "feedback-ask-profiler")
+        # 값 안에 , ; 따옴표가 있어도 조각을 남기지 않고, 접속 문자열의 다음 항목은 남긴다
+        for text, left in (("비밀번호: P@ss;word1 로 접속", " 로 접속"), ("비밀번호=Tr0ub,dor&3", ""), ("password=\"P@ss'w0rd99\" 끝", "\" 끝"),
+                           ("Password=Abcd;ef12;Database=x", ";Database=x"), ('{"password":"abcd1234","name":"kim"}', '","name":"kim"}'),
+                           ("토큰: abcd1234, 그리고 다음", ", 그리고 다음")):
+            self.assertEqual(rsi_common.scrub(text).split("[비밀정보 제거됨]")[-1], left, text)
+        # 설명 글은 남긴다. 다 가리면 교정 근거가 사라진다
+        for plain in ("비밀번호를 바꿨다", "암호를 SHA256 으로 저장해", "pw 는 나중에 정하자", "sa / 관리자 계정"):
+            self.assertEqual(rsi_common.scrub(plain), plain)
 
     def test_log_format(self):
         rsi_common.log("안녕")

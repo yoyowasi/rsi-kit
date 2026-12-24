@@ -190,9 +190,9 @@ second-brain-kit의 dream → `/inbox` 흐름은 대화에서 작업 규칙을 �
 
 ### 수집이 모으는 것
 
-- 대상(Claude Code): `~/.claude/projects/*/*.jsonl` 중 마지막 수집 시작 시각(`collected_until`) 뒤에 바뀐 파일.
+- 대상(Claude Code): `~/.claude/projects/*/*.jsonl` 중 마지막 수집 시작 시각(`collected_until`) 뒤에 바뀐 파일. 발췌를 만드는 규칙이 바뀐 버전으로 올린 뒤 첫 수집은 남아 있는 기록을 처음부터 한 번 다시 읽습니다(이미 저장한 발췌는 id로 걸러집니다. 새로 잡힌 말이 더해져 그만큼 채점 호출이 늘고, 그 말 때문에 끝부분 도구 묶음이 달라진 세션은 모델에 보내지 않는 `:end:` 발췌도 하나 더 생깁니다).
 - 대상(Codex): Codex 폴더의 `state_5.sqlite`(읽기 전용으로 엽니다) `threads` 중 사람이 연 스레드(`source`가 `vscode`·`cli`이고 하위 에이전트가 아닌 것)로, `collected_until` 뒤에 바뀐 것. 그 스레드의 rollout(`.jsonl`)을 통째로 다시 읽고, 이미 저장한 발췌는 id로 걸러 냅니다. 자세한 것은 [Codex 대화를 읽는 방식](#codex-대화를-읽는-방식).
-- 발췌: **사람이 친 말** 하나당 한 줄. 도구 결과, `isMeta`·`isSidechain`·`isCompactSummary` 줄, 사람이 아닌 출처(`origin`)의 줄은 뺍니다. `<system-reminder>` 같은 태그와 앱이 끼워 넣은 알림 블록도 지웁니다. Codex는 사람 말 자리에 끼워 넣는 맥락(`# AGENTS.md instructions` 블록, `<environment_context>` 같은 태그 블록)을 뺍니다.
+- 발췌: **사람이 친 말** 하나당 한 줄. 작업 중에 끼어들어 친 말(기록에는 `attachment`의 `queued_command`로 남습니다)도 셉니다. 도구 결과, `isMeta`·`isSidechain`·`isCompactSummary` 줄, 사람이 아닌 출처(`origin`)의 줄은 뺍니다. `<system-reminder>` 같은 태그와 앱이 끼워 넣은 알림 블록도 지웁니다. Codex는 사람 말 자리에 끼워 넣는 맥락(`# AGENTS.md instructions` 블록, `<environment_context>` 같은 태그 블록)을 뺍니다.
 - 건너뛰는 세션: 저장 폴더 이름이나 `cwd`에 `scratchpad`가 든 세션, 예약 실행(scheduled task) 세션(Claude Code), second-brain 설정 `journal_exclude`에 든 폴더 아래의 세션.
 
 | 발췌 필드 | 뜻 |
@@ -841,7 +841,7 @@ A: 확인하겠습니다.머지했어요.
 - `config.json`은 설치가 씁니다. 키가 없거나 값이 틀리면 기본값(`agents: ["claude"]`, `judge_backend: "claude"`, `judge_model: "haiku"`)으로 읽습니다. 채점 도구가 codex인데 `judge_model`이 없으면 모델 없음으로 읽고, 판정 전에 멈춥니다.
 - `registry.json`의 규칙 항목: `id`, `text`(지금 문구), `adopted`(채택일), `text_since`(지금 문구가 적용된 날), `origin`(채택 근거 인용), `removed`(규칙이 사라진 날, 없으면 `null`), `match`(`direct` / `text` / `unknown`), `since_by_agent`(에이전트별 적용일, 예: `{"claude": "2026-10-27", "codex": "2026-12-02"}`). `direct`는 dream 파일의 처리 결과에서 `[Lnn]` 등으로 직접 찾은 것, `text`는 제안의 `- 규칙:` 문구와 지금 문구의 유사도(0.6 이상)로 찾은 것, `unknown`은 못 찾은 것(채택일이 처음 본 날)입니다.
 - 매 수집 때 규칙 원본과 비교해, 문구가 바뀌었으면 `text`와 `text_since`(그날)를 고치고 `since_by_agent`를 비웁니다. 새 규칙이 생겼으면 항목을 더하고, 사라졌으면 `removed`를 적습니다. 그다음 설치한 에이전트마다 사본에 지금 문구가 보이면, 아직 날짜가 없는 에이전트에 그날을 적습니다. 사람의 승인이 필요 없습니다. 나중에 채택일을 찾아도 이미 정해진 `text_since`는 바뀌지 않습니다.
-- `state.json`의 키: `last_collect`, `last_judge`, `collected_until`, `last_spec_hash`, `proposals`, `review_notice`, `unregistered_notified`, `auth`.
+- `state.json`의 키: `last_collect`, `last_judge`, `collected_until`, `excerpt_rule`, `last_spec_hash`, `proposals`, `review_notice`, `unregistered_notified`, `auth`.
 
 ### 설치되는 곳
 
@@ -851,7 +851,7 @@ A: 확인하겠습니다.머지했어요.
 - 킷이 읽기만 하는 곳:
   - Claude Code: `~/.claude/projects/*/*.jsonl`(대화), `~/.claude/CLAUDE.md`, `~/.claude/projects/*/memory/*.md`
   - Codex: `state_5.sqlite`와 그 스레드의 rollout(대화), `AGENTS.override.md`·`AGENTS.md`, 설치 때만 `models_cache.json`
-  - 볼트: `99_System/배운 규칙.md`(규칙 원본), `90_Archive/`·`00_Inbox/`의 dream 파일
+  - 볼트: `99_System/배운 규칙.md`(규칙 원본), `90_Archive/`·`00_Inbox/`의 dream 파일(`90_Archive/2026/11/`처럼 하위 폴더로 묶어 둔 것도)
   - `~/.second-brain/config.json`(볼트 경로와 `journal_exclude`. 설치 때는 `agents`·`model_backend`·`model`도)
 
 ### 볼트
