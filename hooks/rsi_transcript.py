@@ -14,6 +14,7 @@ import rsi_common
 U_MAX = 1500
 TAIL_MAX = 300
 ARG_MAX = 200
+SCRUB_SPAN = 4000  # 자르기 전에 가려 볼 길이. RSA 개인 키 하나(3.2KB)가 들어간다
 NO_FOLDER = "폴더 없음"
 
 # 출처: C:\dev\second-brain-kit\hooks\brain_common.py 의 _TAGS (그대로 복사)
@@ -51,11 +52,23 @@ def _skipped(obj: dict) -> bool:
                 or obj.get("isVisibleInTranscriptOnly"))
 
 
+def _midturn(obj: dict):
+    """작업 중에 사용자가 끼어들어 친 말(글 또는 블록 목록). 아니면 None.
+    출처: second-brain-kit hooks/brain_common.py 의 _midturn (같은 조건). Claude Code 는 이 말을 user 줄이 아니라
+    attachment(queued_command) 줄로만 남긴다. 작업 알림·다른 세션·앱 알림도 같은 꼴이라 출처가 사람으로 적힌 것만 본다."""
+    a = obj.get("attachment") if obj.get("type") == "attachment" else None
+    if not isinstance(a, dict) or a.get("type") != "queued_command" or a.get("commandMode") != "prompt" or a.get("isMeta"):
+        return None
+    origin = a.get("origin")
+    return a.get("prompt") if isinstance(origin, dict) and origin.get("kind") == "human" else None
+
+
 def _human_text(obj: dict) -> Optional[str]:
     """사람이 친 말(태그 제거). 사람 말이 아니면 None."""
-    if obj.get("type") != "user" or _skipped(obj) or not _is_human_origin(obj):
+    midturn = _midturn(obj)
+    if (obj.get("type") != "user" and midturn is None) or _skipped(obj) or not _is_human_origin(obj):
         return None
-    content = _content(obj)
+    content = _content(obj) if midturn is None else midturn
     if isinstance(content, str):
         text = content
     elif isinstance(content, list):
@@ -67,6 +80,14 @@ def _human_text(obj: dict) -> Optional[str]:
         return None
     text = _INJECTED.sub("", _TAGS.sub("", _valid(text))).strip()
     return text or None
+
+
+def _cut(text: str, limit: int, tail: bool = False) -> str:
+    """앞(tail 이면 뒤) limit 자. 가린 다음에 자른다: 먼저 자르면 값 가운데에서 끊겨, 앞머리(sk-, 비밀번호는)가 사라진 조각이
+    가림 규칙에 걸리지 않고 저장된다."""
+    if tail:
+        return rsi_common.scrub(text[-SCRUB_SPAN:])[-limit:]
+    return rsi_common.scrub(text[:SCRUB_SPAN])[:limit]
 
 
 def _assistant_parts(obj: dict) -> Tuple[List[str], List[dict]]:
@@ -92,7 +113,7 @@ def _tool_arg(name: str, inp) -> str:
         return ""
     if name in _CMD_TOOLS:
         value = inp.get("command")
-        return _valid(value)[:ARG_MAX] if isinstance(value, str) else ""
+        return _cut(_valid(value), ARG_MAX) if isinstance(value, str) else ""
     if name in _FILE_TOOLS:
         value = inp.get("file_path") or inp.get("notebook_path")
         return _valid(value) if isinstance(value, str) else ""
@@ -166,7 +187,7 @@ def parse_transcript(path: Path) -> Tuple[List[dict], Optional[str]]:
 
     def make(ex_id: str, ts: str, u: str, texts: List[str], tools: List[dict]) -> dict:
         return {"id": ex_id, "ts": ts, "project": project,
-                "session": session, "u": u[:U_MAX], "a_tail": "".join(texts)[-TAIL_MAX:], "tools": tools}
+                "session": session, "u": _cut(u, U_MAX), "a_tail": _cut("".join(texts), TAIL_MAX, tail=True), "tools": tools}
 
     # id 는 세션과 시간대에 기대지 않는다(원래 UTC 시각 + 내용 해시). 재개·포크한 세션 파일이 같은 사람 말을
     # 다시 담아도 id 가 같아 store_excerpts 가 하나만 남긴다(같은 교정이 세션 둘로 세어지지 않게).
@@ -258,7 +279,7 @@ def _patch_tools(patch: str, js: bool = False) -> List[dict]:
 def _shell_tool(command) -> dict:
     if isinstance(command, list):
         command = " ".join(str(c) for c in command)
-    return {"name": "Bash", "arg": _valid(command)[:ARG_MAX] if isinstance(command, str) else ""}
+    return {"name": "Bash", "arg": _cut(_valid(command), ARG_MAX) if isinstance(command, str) else ""}
 
 
 def _string_spans(code: str) -> Dict[int, int]:
@@ -367,8 +388,8 @@ def parse_codex_rollout(path: Path, session: str, cwd: Optional[str] = None) -> 
     project = _project_name(seen_cwd)
 
     def make(ex_id: str, ts: str, u: str) -> dict:
-        return {"id": ex_id, "ts": ts, "project": project, "session": session, "u": u[:U_MAX],
-                "a_tail": "".join(texts)[-TAIL_MAX:], "tools": list(tools), "agent": "codex"}
+        return {"id": ex_id, "ts": ts, "project": project, "session": session, "u": _cut(u, U_MAX),
+                "a_tail": _cut("".join(texts), TAIL_MAX, tail=True), "tools": list(tools), "agent": "codex"}
 
     for obj in rows:
         if obj.get("type") != "response_item" or not isinstance(obj.get("payload"), dict):

@@ -80,6 +80,9 @@ class ModelTest(unittest.TestCase):
         self.assertIn("--safe-mode", data["argv"])
         self.assertIn("나의 시스템", data["argv"])
         self.assertEqual(data["RSI_KIT"], "1")
+        # 명령을 친 폴더가 아니라 빈 임시 폴더에서 부르고, 끝나면 지운다
+        self.assertEqual((data["files"], os.path.exists(data["cwd"])), ([], False))
+        self.assertNotEqual(os.path.realpath(data["cwd"]), os.path.realpath(os.getcwd()))
 
     def test_missing_exe(self):
         os.environ["RSI_CLAUDE_EXE"] = ""
@@ -97,6 +100,30 @@ class ModelTest(unittest.TestCase):
         local.parent.mkdir(parents=True)
         local.write_text("x", encoding="utf-8")
         self.assertEqual(rsi_model._find_claude(), str(local))
+
+    @unittest.skipUnless(os.name == "nt", "현재 폴더를 먼저 찾는 것은 Windows 뿐")
+    def test_programs_in_the_current_folder_are_not_picked(self):
+        trap, real = Path(self.tmp.name) / "repo", Path(self.tmp.name) / "bin"
+        for folder in (trap, trap / "bin", real):
+            folder.mkdir()
+            for name in ("claude", "codex"):
+                (folder / (name + ".cmd")).write_text("@exit 0\n", encoding="utf-8")
+        probe = ("import json, os, shutil, sys; sys.path[:0] = sys.argv[1:3]; import rsi_common, rsi_model, setup\n"
+                 "from pathlib import Path; out = []\n"
+                 "for first in ('', '.', 'bin', sys.argv[4]):\n"
+                 "    os.environ['PATH'] = first + os.pathsep + sys.argv[3]; none = Path('none').resolve()\n"
+                 "    out.append([shutil.which('claude'), rsi_model._find_claude(), setup._find_claude(none),\n"
+                 "                rsi_common.codex_exe(), setup._find_codex({}, {})[0]])\n"
+                 "print(json.dumps(out))")
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("nodefaultcurrentdirectoryinexepath", "localappdata")}
+        env.update(USERPROFILE=self.tmp.name, HOME=self.tmp.name)
+        r = subprocess.run([sys.executable, "-c", probe, str(FIX.parents[1] / "hooks"), str(FIX.parents[1] / "tools"), str(real),
+                            os.path.splitdrive(str(trap / "bin"))[1]], cwd=trap, env=env, capture_output=True, text=True)
+        rows = json.loads(r.stdout or "[]")
+        self.assertEqual(len(rows), 4, r.stderr)
+        self.assertNotEqual(rows[0][0].lower(), str(real / "claude.cmd").lower())  # 이 자리에서 shutil.which 는 함정을 고른다
+        want = [str(real / (n + ".cmd")).lower() for n in ("claude", "claude", "codex", "codex")]
+        self.assertEqual([[x.lower() for x in row[1:]] for row in rows], [want] * 4)
 
     def test_extract_json_noise(self):
         self.assertEqual(rsi_model.extract_json('설명 {"a": {"b": 1}} 끝'), {"a": {"b": 1}})

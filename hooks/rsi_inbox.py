@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import rsi_common
-from rsi_common import atomic_write, kit_dir, load_json, now, save_json, today, vault_dir
+from rsi_common import atomic_write, find_files, kit_dir, load_json, now, save_json, today, vault_dir
 from rsi_review import pending_review
 from rsi_spec import DEFAULT_THRESHOLDS, draft_rule
 
@@ -101,8 +101,8 @@ def read_decisions(state: dict) -> None:
         if name not in cache:
             cache[name] = {}
             for folder in ("00_Inbox", "90_Archive"):
-                f = Path(vault) / folder / name
-                if f.is_file():
+                f = next(iter(find_files(Path(vault) / folder, name)), None)  # 년/월 하위 폴더로 옮긴 것도
+                if f:
                     cache[name] = _file_decisions(f)
                     break
         d = cache[name].get(p["number"])
@@ -141,7 +141,8 @@ def select_new(verdicts: dict, state: dict, th: dict) -> Tuple[List[dict], List[
 # ---------------------------------------------------------------- 파일 내용
 
 def _quotes(rec: dict) -> List[str]:
-    return [" ".join(str(q).split())[:QUOTE_MAX] for q in (rec.get("quotes") or [])[:3]]
+    """볼트에 쓸 인용. 판정 캐시에는 가림 규칙을 늘리기 전에 저장한 인용이 남아 있을 수 있어 쓸 때 한 번 더 가린다."""
+    return [rsi_common.scrub(" ".join(str(q).split()))[:QUOTE_MAX] for q in (rec.get("quotes") or [])[:3]]
 
 
 def _quote_line(rec: dict, uncalibrated: bool) -> str:

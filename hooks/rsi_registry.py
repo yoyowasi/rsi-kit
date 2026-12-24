@@ -289,13 +289,13 @@ def _parse_dream(text: str, name: str) -> dict:
 
 
 def adoption_records(vault: Path) -> List[dict]:
-    """볼트 90_Archive·00_Inbox 의 `type: dream` 파일마다 제안·처리 결과를 읽는다."""
+    """볼트 90_Archive·00_Inbox(년/월로 묶어 둔 하위 폴더도)의 `type: dream` 파일마다 제안·처리 결과를 읽는다."""
     records: List[dict] = []
     if vault is None or not Path(vault).is_dir():
         return records
     files: List[Path] = []
     for folder in ("90_Archive", "00_Inbox"):
-        files.extend(sorted((Path(vault) / folder).glob("*dream*.md")))
+        files.extend(rsi_common.find_files(Path(vault) / folder, "*dream*.md"))
     for path in files:
         try:
             text = path.read_text(encoding="utf-8-sig", errors="replace")

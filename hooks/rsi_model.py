@@ -31,7 +31,7 @@ class ModelTimeout(TransientError):
 _AUTH_HEAD = re.compile(r"(?i)\s*(?:failed to authenticate|oauth (?:session|token)|not logged in|invalid api key|"
                         r"please run /login|api error:?\s*401|authentication_error)")
 _AUTH_ANY = re.compile(r"(?i)failed to authenticate|oauth session expired|not logged in|please run /login|"
-                       r"invalid api key|authentication_error|api error:?\s*401")
+                       r"invalid api key|invalid auth token|authentication_error|api error:?\s*401")
 
 
 # 출처: second-brain-kit hooks/brain_common.py 의 _CODEX_AUTH (그대로 복사)
@@ -58,7 +58,7 @@ def _prefix(var: str, default) -> list:
 def _find_claude():
     """PATH, 없으면 ~/.local/bin(Claude Code 기본 설치 위치). 설치 질문(tools/setup.py _find_claude)과 같은 곳을 본다:
     설치는 통과했는데 판정 때 못 찾는 일이 없게."""
-    found = shutil.which("claude")
+    found = rsi_common.which("claude")
     if found:
         return found
     for name in ("claude", "claude.exe"):
@@ -75,7 +75,8 @@ def _exe_prefix():
 def _kill_tree(p):
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=30,
+            taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+            subprocess.run([taskkill, "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=30,
                            creationflags=CREATE_NO_WINDOW)
         else:
             import signal
@@ -123,14 +124,20 @@ def ask_model(system: str, prompt: str, model: str = "haiku", timeout: int = 240
                            "--system-prompt", system]
     env = dict(os.environ)
     env["RSI_KIT"] = "1"
+    tmp = None
     try:
-        code, out, err = _run(cmd, prompt, timeout, env)
+        # 빈 폴더에서 부른다: npm 의 claude.cmd 는 node 를 현재 폴더에서 먼저 찾아, 손으로 친 폴더의 파일이 실행될 수 있다
+        tmp = tempfile.mkdtemp(prefix="rsi-")
+        code, out, err = _run(cmd, prompt, timeout, env, cwd=tmp)
     except subprocess.TimeoutExpired:
         rsi_common.log("모델 호출 시간 초과(%d초)" % timeout)
         raise ModelTimeout("claude -p 시간 초과(%d초)" % timeout)
     except OSError as e:
         rsi_common.log("모델 실행 실패: %s" % e)
         raise TransientError("claude -p 실행 실패: %s" % e)
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     out, err = out.strip(), err.strip()
     if (code == 0 and _AUTH_HEAD.match(out)) or (code != 0 and _AUTH_ANY.search("%s\n%s" % (out, err))):
         rsi_common.log("모델 로그인 오류: %s" % (out or err)[:200])

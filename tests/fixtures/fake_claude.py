@@ -9,7 +9,8 @@ prompt = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 out = os.environ.get("FAKE_ARGV_OUT")
 if out:
     with open(out, "w", encoding="utf-8") as f:
-        json.dump({"argv": sys.argv, "RSI_KIT": os.environ.get("RSI_KIT"), "pid": os.getpid()}, f)
+        json.dump({"argv": sys.argv, "RSI_KIT": os.environ.get("RSI_KIT"), "pid": os.getpid(),
+                   "cwd": os.getcwd(), "files": os.listdir(".")}, f)
 mode = os.environ.get("FAKE_MODE", "json")
 if mode == "auth":
     print("Failed to authenticate: OAuth session expired")
